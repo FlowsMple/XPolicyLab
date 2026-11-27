@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 from typing import Any, Iterable
 
 from ..runtime.progress import is_collision_reason
@@ -256,5 +258,17 @@ def prepare_decision_inputs(
                          "verify its proposed improvement with current observations, and remeasure old poses and IDs.")
         if notes:
             context = {**context, "operating_notes": notes}
+
+    if not is_checkpoint and "rsi_skills" not in context:
+        rsi_file = os.environ.get("WONDERSIM_RSI_SKILLS_FILE")
+        if rsi_file:
+            try:
+                rsi_path = Path(rsi_file).expanduser()
+                if rsi_path.is_file():
+                    rsi_txt = rsi_path.read_text(encoding="utf-8").strip()
+                    if rsi_txt:
+                        context = {**context, "rsi_skills": rsi_txt}
+            except OSError:
+                pass
 
     return PreparedDecision(system=system, context=context, is_checkpoint=is_checkpoint, base_system=base_system)

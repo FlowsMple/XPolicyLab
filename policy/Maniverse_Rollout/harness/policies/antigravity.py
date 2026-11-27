@@ -5,6 +5,7 @@ from collections import deque
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import re
@@ -21,6 +22,64 @@ from .prompts import SYSTEM, prepare_decision_inputs
 
 _CHECKPOINT_TOOL = "checkpoint_decision"
 _QUOTA_RE = re.compile(r"quota\s+(has\s+been\s+)?exhausted|rate\s+limit\s+exceeded", re.I)
+
+
+def _agy_supports_stream_json(agy_bin: str) -> bool:
+    """Check whether ``agy_bin`` supports persistent ``stream-json`` sessions.
+
+    Respects ``WONDERSIM_AGY_STREAM_JSON`` (``0/false/no/off`` disables persistent
+    mode; ``1/true/yes/on`` forces it on). When unset, script wrappers (``#!``)
+    that do not reference ``stream-json`` fall back to one-shot mode.
+    """
+    override = os.environ.get("WONDERSIM_AGY_STREAM_JSON", "").strip().lower()
+    if override in {"0", "false", "no", "off"}:
+        return False
+    if override in {"1", "true", "yes", "on"}:
+        return True
+    resolved_str = shutil.which(agy_bin) if not Path(agy_bin).is_absolute() else agy_bin
+    if not resolved_str:
+        return True
+    resolved = Path(resolved_str)
+    if not resolved.is_file():
+        return True
+    try:
+        head = resolved.read_bytes()[:4096]
+        if head.startswith(b"#!"):
+            text = head.decode("utf-8", errors="ignore").lower()
+            if "stream-json" not in text:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Parse a JSON object from plain text or fenced markdown response."""
+    text = raw_text.strip()
+    if not text:
+        raise ValueError("Empty response text")
+    if text.startswith("```"):
+        body = text.split("\n", 1)[1] if "\n" in text else text[3:]
+        body = body.rsplit("```", 1)[0].strip()
+        try:
+            doc = json.loads(body)
+            if isinstance(doc, dict):
+                return doc
+        except ValueError:
+            pass
+    try:
+        doc = json.loads(text)
+        if isinstance(doc, dict):
+            return doc
+    except ValueError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        doc = json.loads(text[start : end + 1])
+        if isinstance(doc, dict):
+            return doc
+    raise ValueError("Model response did not contain a valid JSON object")
 
 
 def _parse_agy_json_envelope(stdout: str) -> dict[str, Any]:
@@ -332,7 +391,7 @@ class AntigravityCLIPolicy:
         self.sandbox = bool(sandbox)
         self.effort = str(effort).strip() if isinstance(effort, str) and effort.strip() else None
         self.system_prompt = system_prompt.strip() if isinstance(system_prompt, str) and system_prompt.strip() else SYSTEM
-        self.persistent = bool(persistent)
+        self.persistent = bool(persistent) and _agy_supports_stream_json(self.agy_bin)
         self.checkpoint_mode = checkpoint_mode
         self.calls = 0
         self.unknown_usage = 0
@@ -555,11 +614,9 @@ class AntigravityCLIPolicy:
             doc = structured
         elif isinstance(envelope.get("response"), str) and envelope["response"].strip():
             try:
-                doc = json.loads(envelope["response"].strip())
+                doc = _extract_json_object(envelope["response"])
             except ValueError:
                 return [(None, {"error": "Model response was not valid JSON matching the tool_calls schema."})]
-            if not isinstance(doc, dict):
-                return [(None, {"error": "Model response must be a JSON object."})]
         else:
             return [(None, {"error": "Model returned empty output without tool_calls."})]
         return _extract_tool_calls(doc, allowed_names=set(tool_names) if tool_names else None)
