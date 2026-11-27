@@ -22,6 +22,9 @@ A preview covers only its checked stages. After motion, verify the effect needed
 For a pickup, compare hand and object motion in the same frame. For a whole assembly, check that its
 parts follow together. Before a handover release, check receiver load. For placement, check support
 before opening and stability after release and withdrawal. Preserve independently supported objects.
+When the robot has a shared lift platform, do not raise the platform unless necessary; lift and raise
+objects using the robotic arm joints while keeping the platform height unchanged, and only raise the
+platform when arm reach alone cannot reach the target height or a bimanual co-lift requires it.
 
 Batch independent read queries on one observation. One enabled memory update about observed facts may
 accompany them. Wait for results before dependent queries. Submit a motion, submit_trajectory, a skill
@@ -183,6 +186,17 @@ def operating_notes(context, tools):
     if not fresh_lift and "propose_placement" in by_name:
         notes.append("For a delivery with a constrained landing, screen the destination before choosing "
                      "a grip. Leave room for the holding hand at entry, release and withdrawal.")
+    move_props = move.schema.get("properties", {}) if move and isinstance(move.schema, dict) else {}
+    shared_lift = (
+        isinstance(context.get("observation_spec", {}).get("shared_motion_joints"), dict)
+        or "lift_position_m" in move_props
+    )
+    if shared_lift:
+        notes.append("Do not raise the shared lift platform (decreasing lift_position_m / left_joint) "
+                     "unless necessary; lift objects with the robotic arm joints while keeping the "
+                     "platform at its current height (pass the current body_joint_state as lift_position_m "
+                     "when supported). Only raise the platform when arm reach alone cannot reach the target "
+                     "height or a bimanual co-lift requires the shared lift.")
     if "inspect_reference_video" in by_name:
         reference = context.get("observation_spec", {}).get("reference_video", {})
         goal = reference.get("reference_instruction")
