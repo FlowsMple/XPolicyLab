@@ -1,0 +1,39 @@
+policy_name: Maniverse_Rollout
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: null
+gpu_id: null
+eval_batch: false
+
+# Harness policy settings (used by model.py policy server)
+provider: qwen
+model: qwen4-max
+base_url: null
+api_key_env: null
+agy_bin: agy
+agy_sandbox: true
+agy_effort: null
+agy_persistent: true
+agy_checkpoint_mode: inline
+prompt_caching: true
+memory: true
+mock_policy: false
+max_ticks: 8000
+max_api_calls: 96
+max_reported_tokens: 12000000
+max_output_tokens: 49152
+request_seconds: 240
+wall_seconds: 3600
+api_retries: 2
+skills_directory: null
+run_root: null
+harness_mode: auto
+privileged:
+  default: true
+  overrides: {}

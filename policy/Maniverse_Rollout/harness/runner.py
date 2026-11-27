@@ -1,0 +1,883 @@
+"""Autonomous observation, decision and execution harness for one continuous episode."""
+from __future__ import annotations
+
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from inspect import Parameter, signature
+import json
+import math
+import time
+
+from jsonschema import Draft202012Validator
+
+from .artifacts import write_json
+from .contracts import (
+    Feedback, RejectedAction, RetryablePolicyError, RolloutLimit, Tool, ToolResult,
+    check_running, is_stopped,
+)
+from .runtime.action_receipt import RECEIPT_LIMIT, compact_action_receipt, resolved_pose_actions
+from .runtime.progress import PhysicalProgress
+from .runtime.query_context import (
+    CurrentTickQueries, PLANNING_TOOLS, READ_QUERY_RESULT, arguments_key,
+    planning_evidence, visible_plans, visible_rows,
+)
+from .runtime.recovery import RecoveryQueue, conditional_pickup_goals, grasp_query_origin
+from .runtime.skills import AGENT_INSTRUCTIONS, load_skills, skill_catalog, skill_for_prompt, skill_tool
+from .runtime.skill_updates import apply_skill_update, failure_evidence, update_skill_tool
+from .runtime.trajectory import CHECKPOINT, checkpoint_verdict, trajectory_tool, validate_groups
+from .runtime.transfer_budget import environment_transfer_timing, observed_transfer_timing
+
+END = Tool("end_attempt", "Finish with a reason and your observed outcome.", {
+    "type": "object", "properties": {"reason": {"type": "string", "minLength": 1},
+                                     "outcome": {"enum": ["completed", "blocked"]}}, "required": ["reason"],
+    "additionalProperties": False,
+})
+MEMORY = Tool("update_memory", "Replace the persistent episode note. Include confirmed progress, failed attempts "
+              "and next steps. Mark coordinates with the observation tick.", {
+                  "type": "object", "properties": {"note": {"type": "string", "maxLength": 4000}},
+                  "required": ["note"], "additionalProperties": False,
+              })
+DEFAULT_RESUME_HOOKS_FACTORY = None
+
+
+def _physics_seconds(environment):
+    telemetry = getattr(environment, "physics_telemetry", None)
+    if callable(telemetry):
+        data = telemetry()
+        if isinstance(data, dict) and isinstance(data.get("physics_step_seconds"), (int, float)):
+            return float(data["physics_step_seconds"])
+    raw = getattr(environment, "physics_step_seconds", None)
+    return float(raw) if isinstance(raw, (int, float)) else None
+
+
+def _can_restore_placement_queries(environment) -> bool:
+    if callable(getattr(environment, "restore_placement_queries", None)):
+        return True
+    return callable(getattr(getattr(environment, "_placement_ids", None), "restore_requeries", None))
+
+
+def _restore_placement_queries(environment, queries, validators) -> None:
+    restore = getattr(environment, "restore_placement_queries", None)
+    if callable(restore):
+        restore(queries, validators)
+        return
+    placement_ids = getattr(environment, "_placement_ids", None)
+    if callable(getattr(placement_ids, "restore_requeries", None)):
+        placement_ids.restore_requeries(queries, validators)
+
+
+def compact_retry_plan(attempt_agent):
+    """Keep actionable retry guidance in every turn without re-sending bulky evidence dumps."""
+    if not isinstance(attempt_agent, dict) or attempt_agent.get("next_attempt") is None:
+        return None
+
+    def slim(entry):
+        if not isinstance(entry, dict):
+            return entry
+        return {k: entry[k] for k in ("source", "decision", "summary", "plan", "inspected_frames") if k in entry}
+
+    compact = {"agent": attempt_agent.get("agent"), "next_attempt": slim(attempt_agent["next_attempt"])}
+    lessons = attempt_agent.get("previous_lessons")
+    if isinstance(lessons, list) and lessons:
+        compact["previous_lessons"] = [slim(item) for item in lessons[-3:]]
+    return compact
+
+
+def capability_request(environment, job):
+    policy = job.get("privileged")
+    if policy is None:
+        return dict.fromkeys(job["tools"], True)
+    modes = policy.get("overrides", {})
+    catalog = getattr(environment, "capabilities", None)
+    if catalog is not None:
+        unknown = set(modes) - set(catalog)
+        if unknown:
+            raise ValueError(f"unknown capabilities: {sorted(unknown)}")
+    defaults = dict.fromkeys(catalog or (), "if_available") if policy.get("default") else {}
+    return defaults | modes
+
+
+def accepts_instruction(environment):
+    parameters = signature(environment.reset).parameters
+    return "instruction" in parameters or any(v.kind == Parameter.VAR_KEYWORD for v in parameters.values())
+
+
+def prepare_interface(environment, job, output, modes, skills):
+    requested = [k for k, mode in modes.items() if mode]
+    set_tick_limit = getattr(environment, "set_rollout_tick_limit", None)
+    if callable(set_tick_limit):
+        set_tick_limit(job["max_ticks"])
+    spec = environment.describe(requested)
+    native = spec.native_instruction if spec.native_instruction is not None else spec.instruction
+    instruction = job.get("instruction") or spec.instruction
+    if not instruction.strip():
+        raise ValueError("environment_task_underspecified")
+    bound = spec.evaluator_bound
+    if bound is None:
+        # An instruction-aware adapter may simply echo the user's text. Such an
+        # echo cannot bind an evaluator. A legacy reset still describes its own goal.
+        declares_native_goal = spec.native_instruction is not None or not accepts_instruction(environment)
+        bound = job.get("instruction") is None or (declares_native_goal and instruction == native)
+    spec = replace(spec, instruction=instruction, native_instruction=native, evaluator_bound=bound)
+    available = {tool.name: tool for tool in spec.read_tools}
+    trajectory = trajectory_tool(spec, job.get("memory", True))
+    builtin = [trajectory, END]
+    if job.get("memory", True):
+        builtin.append(MEMORY)
+    reserved = {END.name, MEMORY.name, "read_skill", trajectory.name, CHECKPOINT.name}
+    if (getattr(environment, "supports_tick_scoped_query_results", False)
+            and PLANNING_TOOLS.intersection(available).intersection(requested)):
+        builtin.append(READ_QUERY_RESULT)
+        reserved.add(READ_QUERY_RESULT.name)
+    if skills:
+        builtin.extend((skill_tool(skills), update_skill_tool(skills)))
+        reserved.add("update_skill")
+    if (len(available) != len(spec.read_tools) or spec.action.name in reserved
+            or (reserved | {spec.action.name}) & available.keys()):
+        raise ValueError("conflicting_environment_tools")
+    missing = set(requested) - available.keys()
+    required = sorted(k for k in missing if modes[k] is True)
+    if required:
+        raise ValueError("unsupported_environment_tools: " + ", ".join(required))
+    if (job.get("privileged") or {}).get("default"):
+        requested += [k for k in available if k not in modes]
+    if spec.simultaneous_key and not callable(getattr(environment, "step_group", None)):
+        raise ValueError("environment_declares_simultaneous_actions_without_step_group")
+    tools = [spec.action, *builtin, *(available[k] for k in requested if k in available)]
+    validators = {}
+    for tool in tools:
+        Draft202012Validator.check_schema(tool.schema)
+        validators[tool.name] = Draft202012Validator(tool.schema)
+    write_json(output / "interface.json", {
+        "instruction": instruction, "native_instruction": native, "evaluator_bound": bound,
+        **({"reward_reference": spec.reward_reference} if spec.reward_reference is not None else {}),
+        "unavailable_optional": sorted(missing), "observation": spec.observation,
+        "available_skills": skill_catalog(skills),
+        "tools": [tool.definition() for tool in tools],
+    })
+    return spec, tools, validators
+
+
+def decide(policy, context, images, tools, job, output, deadline, prior_usage=None):
+    prior_usage = prior_usage or {}
+    for attempt in range(job.get("api_retries", 2) + 1):
+        check_running(output, deadline)
+        usage = policy.usage
+        if usage["api_calls"] + prior_usage.get("api_calls", 0) >= job["max_api_calls"]:
+            raise RolloutLimit("api_call_budget")
+        if usage["reported_tokens"] + prior_usage.get("reported_tokens", 0) >= job["max_reported_tokens"]:
+            raise RolloutLimit("reported_token_budget")
+        try:
+            return policy.decide(context, images, tools, deadline=deadline)
+        except RetryablePolicyError as error:
+            if attempt == job.get("api_retries", 2):
+                raise
+            context = {**context, "api_retry": {"reason": str(error), "action_executed": False,
+                                                "instruction": "Return complete tool calls using the available schema."}}
+            time.sleep(max(0., min(.5 * 2 ** min(attempt, 4), deadline - time.monotonic())))
+
+
+def trace_event(trace, event, row):
+    trace.write(json.dumps({"event": event, **row}, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+@contextmanager
+def measure_seconds(totals, name):
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        totals[name] = totals.get(name, 0.) + (time.perf_counter() - started)
+
+
+class Episode:
+    def __init__(self, environment, policy, job, output, deadline):
+        self.env = environment
+        self.policy = policy
+        self.job = job
+        self.output = output
+        self.deadline = deadline
+        self.timing_seconds = {}
+        self.query_seconds = {}
+        self.reads_at_tick = set()
+        self.read_calls = 0
+        self.repeated_read_calls = 0
+        self.geometry_cache_hits = 0
+        self.feedback = Feedback()
+        self.ticks = self.actions = 0
+        self.history = deque(maxlen=6)
+        self.failed_moves = deque(maxlen=8)
+        self.plan_results = deque(maxlen=16)
+        self.query_cache = CurrentTickQueries() if getattr(environment, "supports_tick_scoped_query_results", False) else None
+        self.memory = self.skill = None
+        self.skill_failures = {}
+        self.attachments = []
+        self.batch_results = []
+        self.prior_usage = {}
+        self.progress = PhysicalProgress()
+        self.gripper_audit = None
+        self.visible_candidates = {}
+        self.recovery = RecoveryQueue()
+        self.compare_recovery = getattr(environment, "compare_recovery", None)
+        self.transfer_timing_observations = deque(maxlen=12)
+        self.resumed_placement_queries = {}
+        self.inspected_joints = {}
+        self.placement_previews = {}
+
+    def remember_joint_inventory(self, args, result, tick):
+        label = args.get("label")
+        if not isinstance(label, str) or not label or not args.get("include_joint_frames") or not isinstance(result, dict):
+            return
+        joints = result.get("joints")
+        frames = result.get("joint_frames")
+        if not isinstance(joints, dict) or not isinstance(frames, dict):
+            return
+        inventory = {j: {k: row[k] for k in ("lower", "upper")} for j, row in joints.items()
+                     if isinstance(row, dict) and isinstance(frames.get(j), dict) and frames[j].get("available") is True
+                     and all(type(row.get(k)) in (float, int) and math.isfinite(row[k]) for k in ("lower", "upper"))
+                     and row["lower"] < row["upper"]}
+        if inventory:
+            self.inspected_joints[label] = {"observed_at_tick": tick, "joint_limits": inventory}
+
+    def placement_lookahead(self, state, validators):
+        peer = state.get("available_parallel_placement")
+        if not isinstance(peer, dict):
+            return {}
+        free, held = peer.get("unloaded_arm"), peer.get("held_label")
+        if not free or not held or "propose_edge_grasp" not in validators:
+            return {}
+        checked = [w for row in reversed(self.plan_results) for w in row.get("empty_arm_waypoints", ())
+                   if w["arm"] == free and w["label"] != held and w["native_tick"] == self.ticks]
+        if checked:
+            preview = self.compare_placement_staging(peer, checked[0], validators)
+            comparison = ("Compare the entry alone and with the empty-arm waypoint using preview_motion. "
+                          if "preview_motion" in validators and not preview else "")
+            return {"placement_lookahead": {"empty_arm": free, "held_object": held, "checked_waypoints": checked[:2],
+                    **({"entry_comparison": preview} if preview else {}),
+                    "next": comparison + "For an intended later operation, place can take the empty-arm pose in its group."}}
+        other = {label: row for label, row in self.inspected_joints.items() if label != held}
+        if not other:
+            return {}
+        return {"placement_lookahead": {"empty_arm": free, "held_object": held, "previously_inspected_joints": other,
+                "next": "If a later operation calls for a one-sided push on an inspected joint, choose its "
+                        "target from the instruction and query propose_edge_grasp on the empty arm with "
+                        "contact_mode=push and include_open_standoff=true. Only the empty-arm approach can overlap "
+                        "this placement. Recheck contact and joint state afterward. Place alone if no next operation applies."}}
+
+    def compare_placement_staging(self, peer, waypoint, validators):
+        """Compare an observed placement entry with and without the queried free-arm setup."""
+        if "preview_motion" not in validators or not callable(getattr(self.env, "query", None)):
+            return None
+        for row in reversed(self.plan_results):
+            preview = row.get("entry_motion_preview_input") or {}
+            for option in preview.get("candidates", [preview]):
+                actions = option.get("actions", ())
+                if len(actions) != 1:
+                    continue
+                carry = actions[0]
+                if (carry.get("kind") != "pose" or carry.get("arm") != peer.get("holding_arm")
+                        or carry.get("carry_label") != peer["held_label"]):
+                    continue
+                stage = {"kind": "pose", "arm": waypoint["arm"], "pose": waypoint["pose"]}
+                query = {"candidates": [{"id": "placement_entry", "actions": [carry]},
+                                        {"id": "placement_entry_and_setup", "actions": [carry, stage]}]}
+                validator = validators["preview_motion"]
+                if not validator.is_valid(query):
+                    return None
+                origin = row.get("input", {})
+                landing = option.get("id") or origin.get("placement_id")
+                key = (landing, origin.get("support_label"), json.dumps(query, sort_keys=True))
+                if key not in self.placement_previews:
+                    if len(self.placement_previews) >= 2:
+                        return None
+                    try:
+                        report = self.query("preview_motion", query)
+                    except RejectedAction as error:
+                        report = {"native_tick": self.ticks, **error.report()}
+                    if not isinstance(report, dict) or report.get("native_tick") != self.ticks:
+                        return None
+                    evidence = {k: report[k] for k in ("native_tick", "candidates", "rejected", "scope") if k in report}
+                    if landing:
+                        evidence["placement_id"] = landing
+                    if origin.get("support_label"):
+                        evidence["support_label"] = origin["support_label"]
+                    evidence["scope_of_comparison"] = (
+                        "Entry motion only. The paired option also brings the unloaded arm to its queried waypoint. "
+                        "Contact, final placement, release and the later operation require fresh checks.")
+                    self.placement_previews[key] = evidence
+                    trace_event(self.trace, "automatic_placement_preview",
+                                {"native_tick": self.ticks, "input": query, "result": evidence})
+                return self.placement_previews[key]
+        return None
+
+    def remember_candidates(self, result, tool=None, args=None, tick=None):
+        """Resolve action IDs only from grasp geometry already shown at this tick."""
+        if tool == "propose_handover":
+            self.recovery.remember_handover(args, result, self.ticks if tick is None else tick)
+            return
+        options = result.get("options")
+        groups = [result]
+        if isinstance(options, list):
+            groups.extend(r for r in options if isinstance(r, dict))
+        rows = [(result, tool, args), (result.get("candidate"), tool, args)]
+        for group in groups:
+            source_tool, source_args = tool, args
+            if (tool == "propose_functional_transfer" and isinstance(args, dict) and "label" in args
+                    and "support_label" in args and group.get("placement") and group.get("arm")):
+                landing = group["placement"]
+                source_tool = result.get("grasp_method")
+                source_args = {"label": args["label"], "arm": group["arm"]}
+                if landing.get("placement_id"):
+                    source_args.update(placement_id=landing["placement_id"], support_label=args["support_label"])
+                elif "object_pose" in landing and "approach_offset_m" in landing:
+                    source_args.update(goal_object_pose=landing["object_pose"], approach_offset_m=landing["approach_offset_m"])
+            for field in ("candidates", "pickup_only_candidates", "partial_candidates"):
+                if isinstance(group.get(field), list):
+                    rows.extend((row, source_tool, source_args) for row in group[field])
+        sources = result.get("handover_source_grasps")
+        if isinstance(sources, dict):
+            goals = conditional_pickup_goals(result, args, self.ticks if tick is None else tick)
+            for donor, group in sources.items():
+                if not isinstance(group, list):
+                    continue
+                for row in group:
+                    if not isinstance(row, dict):
+                        continue
+                    landings = goals.get((donor, row.get("candidate_id"), row.get("grasp_key")))
+                    if landings:
+                        for landing in sorted(landings):
+                            source_args = {"arm": donor, "label": args["label"], "support_label": args["support_label"],
+                                           "placement_id": landing}
+                            if result.get("grasp_method") == "propose_edge_grasp":
+                                source_args["pickup_strategy"] = "low_gravity_moment"
+                            rows.append((row, result.get("grasp_method"), source_args))
+                    else:
+                        rows.append((row, tool, args))
+        comparison = result.get("landing_family_comparison") or {}
+        if comparison.get("native_tick") == (self.ticks if tick is None else tick):
+            for option in comparison.get("options", ()):
+                query = option.get("query", {})
+                if query.get("tool") == tool and isinstance(query.get("input"), dict):
+                    rows.extend((candidate, tool, query["input"]) for candidate in option.get("complete_candidates", ()))
+        for row, source_tool, source_args in rows:
+            if isinstance(row, dict) and isinstance(row.get("candidate_id"), str) and row.get("grasp_key"):
+                entry = {k: row[k] for k in
+                    ("arm", "label", "grasp_key", "pregrasp_pose", "tool_pose", "lift_pose",
+                     "contact_mode", "joint", "joint_target", "holding_arm") if k in row}
+                previous = self.visible_candidates.get(row["candidate_id"], {})
+                origin = grasp_query_origin(source_tool, source_args, self.ticks if tick is None else tick, previous.get("source_query"))
+                if origin:
+                    entry["source_query"] = origin
+                self.visible_candidates[row["candidate_id"]] = entry
+
+    def observe_execution(self, actions, report, before, after, feedback=None):
+        actions = resolved_pose_actions(actions, report)
+        cost = observed_transfer_timing(actions, report, before, after)
+        if cost is not None:
+            self.transfer_timing_observations.append(cost)
+        self.progress.observe(actions, report, ticks=after - before, native_tick=after,
+                              feedback=feedback, candidates=self.visible_candidates)
+        sync_progress = getattr(self.env, "sync_physical_progress", None)
+        if callable(sync_progress):
+            sync_progress(self.progress.context())
+        if callable(self.compare_recovery):
+            self.recovery.observe(actions, report, before, after, self.visible_candidates)
+        if before < after:
+            self.visible_candidates.clear()
+
+    def refresh_recovery(self):
+        if not callable(self.compare_recovery):
+            return {}
+        with measure_seconds(self.timing_seconds, "automatic_recovery"):
+            for entry in self.recovery.comparisons(self.compare_recovery, self.job["max_ticks"] - self.ticks):
+                trace_event(self.trace, "automatic_recovery", entry)
+                self.remember_recovery(entry)
+        if self.recovery.current:
+            return {"automatic_recovery": list(self.recovery.current.values())}
+        return {}
+
+    def remember_recovery(self, entry):
+        if entry["kind"] == "grasp":
+            result = entry["comparison"]
+            for option in [*result.get("options", []), *result.get("pickup_only_options", [])]:
+                origin = option.get("source_query", {})
+                self.remember_candidates({"candidates": [option]}, origin.get("tool"),
+                                         origin.get("input"), entry["native_tick"])
+                candidate = self.visible_candidates.get(option.get("candidate_id"), {})
+                if origin.get("goal_ambiguous") and candidate.get("source_query"):
+                    candidate["source_query"]["goal_ambiguous"] = True
+        elif entry["kind"] == "route" and self.recovery.route is not None:
+            self.recovery.route["deferred"] = entry["comparison"].get("retry_after_state_change") is True
+
+    def restore_progress(self, source, end_tick, *, resume_hooks):
+        recorded_policy_results = resume_hooks["recorded_policy_results"]
+        recorded_placement_queries = resume_hooks["recorded_placement_queries"]
+        previous = None
+        for owner, item in recorded_policy_results(source, end_tick):
+            if owner != previous:
+                self.visible_candidates.clear()
+                self.recovery.new_worker()
+                previous = owner
+            if item["event"] == "automatic_recovery":
+                self.remember_recovery(item)
+                continue
+            before, after = item["before_tick"], item["after_tick"]
+            if item["event"] == "group_result" or item.get("tool") == "move":
+                actions = item["actions"] if item["event"] == "group_result" else [item["input"]]
+                self.observe_execution(actions, item["result"], before, after)
+            elif item["tool"] in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover"):
+                self.remember_candidates(item["result"], item["tool"], item["input"], before)
+            elif item["tool"] == "inspect_geometry":
+                self.remember_joint_inventory(item["input"], item["result"], before)
+        self.visible_candidates.clear()
+        self.recovery.new_worker()
+        if _can_restore_placement_queries(self.env):
+            self.resumed_placement_queries = recorded_placement_queries(source, end_tick)
+
+    def request(self, context, images, tools):
+        if self.spec.reward_reference is not None:
+            context = {**context, "reward_reference": self.spec.reward_reference}
+        phase = "policy_checkpoint" if context.get("mode") == "checkpoint" else "policy_plan"
+        with measure_seconds(self.timing_seconds, phase):
+            return decide(self.policy, context, images, tools, self.job, self.output, self.deadline, self.prior_usage)
+
+    def observe(self):
+        with measure_seconds(self.timing_seconds, "observation"):
+            return self.env.observe()
+
+    def query(self, name, args):
+        with measure_seconds(self.query_seconds, name):
+            return self.env.query(name, args)
+
+    def note(self, text):
+        self.memory = {"tick": self.ticks, "note": text}
+        write_json(self.output / "memory.json", self.memory)
+
+    def record_result(self, event, row):
+        trace_event(self.trace, event, row)
+        if self.job.get("skills_directory"):
+            evidence = failure_evidence(event, row)
+            if evidence:
+                self.skill_failures[evidence["failure_id"]] = evidence
+
+    def execute(self, actions):
+        remaining = self.job["max_ticks"] - self.ticks
+        check_running(self.output, self.deadline)
+        if remaining <= 0:
+            raise RolloutLimit("environment_step_budget")
+        limits = {"max_ticks": remaining, "deadline": self.deadline}
+        if self.gripper_audit is not None:
+            before = self.env.gripper_audit_boundary(self.gripper_audit)
+        try:
+            with measure_seconds(self.timing_seconds, "environment_action"):
+                result = (self.env.step(actions[0], **limits) if len(actions) == 1
+                          else self.env.step_group(actions, **limits))
+        except RejectedAction as error:
+            report = error.report()
+            self.failed_moves.append({"input": actions[0] if len(actions) == 1 else actions, **report})
+            self.observe_execution(actions, report, self.ticks, self.ticks)
+            return report
+        if type(result.ticks) is not int or not 0 <= result.ticks <= remaining:
+            raise RuntimeError("adapter_step_count_outside_budget")
+        if self.gripper_audit is not None and result.ticks:
+            self.gripper_audit.observe(actions, before, self.env.gripper_audit_boundary(self.gripper_audit))
+        self.feedback = result.feedback if self.spec.evaluator_bound else replace(result.feedback, success=None)
+        self.observe_execution(actions, result.execution, self.ticks, self.ticks + result.ticks, self.feedback)
+        if result.ticks == 0:
+            if "rejected" in result.execution:
+                self.failed_moves.append({"input": actions[0] if len(actions) == 1 else actions, **result.execution})
+            return {**result.execution, "applied_ticks": 0}
+        self.actions += 1
+        self.ticks += result.ticks
+        self.failed_moves.clear()
+        self.reads_at_tick.clear()
+        self.plan_results.clear()
+        if self.query_cache is not None:
+            self.query_cache.clear()
+        self.placement_previews.clear()
+        return result.execution
+
+    def review(self, groups, execution, submission):
+        observation = self.observe()
+        context = {"mode": "checkpoint", "task": self.spec.instruction, "native_tick": self.ticks,
+                   "remaining_ticks": self.job["max_ticks"] - self.ticks,
+                   "observation": observation.state, "image_names": [image.name for image in observation.images],
+                   "finished_group": groups[0], "execution": compact_action_receipt(execution),
+                   "pending_group": groups[1], "feedback": asdict(self.feedback),
+                   "physical_progress": self.progress.context(), **self.refresh_recovery()}
+        calls = []
+        try:
+            calls = self.request(context, observation.images, [CHECKPOINT])
+            name, args = calls[0]
+            if len(calls) == 1 and name == CHECKPOINT.name and Draft202012Validator(CHECKPOINT.schema).is_valid(args):
+                verdict = checkpoint_verdict(args, context)
+            else:
+                verdict = {"decision": "REPLAN", "reason": "Invalid checkpoint response."}
+        except RetryablePolicyError as error:
+            verdict = {"decision": "REPLAN", "reason": str(error)}
+        trace_event(self.trace, "checkpoint", {"request": self.policy.usage["api_calls"],
+                    "submission": submission, "tick": self.ticks, "calls": calls, **verdict})
+        return verdict
+
+    def trajectory(self, plan, submission):
+        groups = plan["groups"]
+        validate_groups(groups, self.spec.simultaneous_key, getattr(self.spec, "solo_action_schemas", ()))
+        if "memory" in plan:
+            self.note(plan["memory"])
+        results = []
+        report = {"groups": results}
+        if len(groups) == 1 and groups[0].get("expectation"):
+            report["expectation_for_next_observation"] = groups[0]["expectation"]
+        for number, group in enumerate(groups, 1):
+            before = self.ticks
+            execution = self.execute(group["actions"])
+            results.append(execution)
+            self.record_result("group_result", {"request": submission, "group": number, "before_tick": before,
+                               "after_tick": self.ticks, "actions": group["actions"], "result": execution})
+            if number == len(groups):
+                break
+            if ("rejected" in execution or execution.get("interrupted") or execution.get("arrived") is False
+                    or self.feedback.terminated or self.feedback.truncated or self.ticks >= self.job["max_ticks"]):
+                report["pending_discarded"] = True
+                break
+            if (self.spec.observation.get("candidate_id_scope") == "current_native_tick" and self.ticks > before
+                    and any("candidate_id" in action for action in groups[1]["actions"])):
+                report.update(pending_discarded=True, pending_discard_reason="candidate_expired_after_first_group")
+                break
+            try:
+                verdict = self.review(groups, execution, submission)
+            except RolloutLimit as error:
+                trace_event(self.trace, "checkpoint_discarded", {"submission": submission, "tick": self.ticks,
+                            "reason": str(error)})
+                raise
+            report["checkpoint"] = verdict
+            if verdict["decision"] != "CONTINUE":
+                report["pending_discarded"] = True
+                break
+        return report
+
+    def dispatch(self, name, args, request, skills, outcome):
+        if name == self.spec.action.name:
+            return self.execute([args])
+        if name == "submit_trajectory":
+            return self.trajectory(args, request)
+        if name == END.name:
+            outcome.update(model_reason=args["reason"][:1000], model_outcome=args.get("outcome", "blocked"))
+            if not self.spec.evaluator_bound and outcome["model_outcome"] == "completed":
+                self.feedback = Feedback(terminated=True, reason="model_finished_unscored")
+            else:
+                self.feedback = Feedback(truncated=True, reason="model_ended_attempt")
+            return {"reason": self.feedback.reason}
+        if name == MEMORY.name:
+            self.note(args["note"])
+            return {"saved_at_tick": self.ticks}
+        if name == "read_skill":
+            self.skill = skills[args["name"]]
+            return self.skill
+        if name == READ_QUERY_RESULT.name and self.query_cache is not None:
+            return self.query_cache.read(args["result_id"])
+        if skills and name == "update_skill":
+            try:
+                receipt = apply_skill_update(self.job["skills_directory"], skills, args, self.skill_failures, self.output)
+            except RejectedAction:
+                raise
+            except (OSError, ValueError) as error:
+                raise RejectedAction("skill_update_failed", detail=str(error)) from error
+            self.skill = skills[args["name"]]
+            return receipt
+        key = arguments_key(args)
+        read_key = (name, key)
+        self.read_calls += 1
+        self.repeated_read_calls += int(read_key in self.reads_at_tick)
+        self.reads_at_tick.add(read_key)
+        cache = self.query_cache
+        reply = cache.measurement_result(name, args, key) if cache is not None else None
+        if reply is None:
+            reply = self.query(name, args)
+            if cache is not None:
+                cache.remember_measurement(name, args, key, reply)
+        else:
+            self.geometry_cache_hits += 1
+        if isinstance(reply, ToolResult):
+            self.attachments.extend(reply.images)
+            return reply.data
+        return reply
+
+    def run(self, interface, skills, outcome, trace):
+        self.spec, tools, validators = interface
+        self.trace = trace
+        agent_file = self.output / "attempt_agent.json"
+        attempt_agent = json.loads(agent_file.read_text()) if agent_file.is_file() else None
+        retry_plan = compact_retry_plan(attempt_agent)
+        if (attempt_agent and attempt_agent.get("next_attempt") is not None
+                and attempt_agent["next_attempt"].get("decision") == "retry"
+                and self.memory is None and self.job.get("memory", True)):
+            prior_memory = attempt_agent.get("previous_episode_memory")
+            if isinstance(prior_memory, dict) and isinstance(prior_memory.get("note"), str) and prior_memory["note"].strip():
+                self.memory = {"tick": prior_memory.get("tick"), "note": prior_memory["note"][:4000],
+                               "from_previous_attempt": True}
+        read_names = {tool.name for tool in self.spec.read_tools} & validators.keys()
+        if READ_QUERY_RESULT.name in validators:
+            read_names.add(READ_QUERY_RESULT.name)
+        if skills:
+            read_names.add("read_skill")
+        while not (self.feedback.terminated or self.feedback.truncated):
+            check_running(self.output, self.deadline)
+            if self.ticks >= self.job["max_ticks"]:
+                raise RolloutLimit("environment_step_budget")
+            observation = self.observe()
+            context = {"task": self.spec.instruction, "observation_spec": self.spec.observation,
+                       "observation": observation.state, "feedback": asdict(self.feedback),
+                       "native_tick": self.ticks, "episode_memory": self.memory, "active_skill": skill_for_prompt(self.skill),
+                       "physical_progress": self.progress.context(), **self.placement_lookahead(observation.state, validators),
+                       **self.refresh_recovery(),
+                       "evaluator_bound": self.spec.evaluator_bound, "recent_decisions": list(self.history),
+                       "rejected_moves_at_current_tick": list(self.failed_moves),
+                       "planning_queries_at_current_tick": list(self.plan_results),
+                       "remaining_ticks": self.job["max_ticks"] - self.ticks,
+                       "remaining_api_calls": (self.job["max_api_calls"] - self.policy.usage["api_calls"]
+                                               - self.prior_usage.get("api_calls", 0)),
+                       "remaining_wall_seconds": max(0, int(self.deadline - time.monotonic()))}
+            if skills:
+                context.update(skill_instructions=AGENT_INSTRUCTIONS, available_skills=skill_catalog(skills),
+                               skill_failures=list(self.skill_failures.values())[-8:])
+            if retry_plan is not None:
+                context["retry_plan"] = retry_plan
+            if self.batch_results:
+                context["query_results"] = self.batch_results
+                previous = self.batch_results[0]["request"]
+                context["recent_decisions"] = [r for r in self.history if r["request"] != previous]
+            latest = self.policy.usage["api_calls"]
+            if self.query_cache is not None:
+                fresh = [r for r in (*context["recent_decisions"], *self.batch_results) if r["request"] == latest]
+                geometries = self.query_cache.geometry_context(self.ticks, fresh)
+                if geometries:
+                    context["geometry_at_current_tick"] = geometries
+            for key in ("recent_decisions", "query_results"):
+                if key in context:
+                    context[key] = visible_rows(context[key], self.skill, self.query_cache, self.ticks, latest)
+            if self.query_cache is not None:
+                context["planning_queries_at_current_tick"] = visible_plans(
+                    self.plan_results, (*context["recent_decisions"], *context.get("query_results", ())))
+            calls = self.request(context, (*observation.images, *self.attachments), tools)
+            request = self.policy.usage["api_calls"]
+            self.attachments.clear()
+            self.batch_results = []
+            batch = len(calls) > 1
+            batch_names = [name for name, _ in calls]
+            mixed = batch and (not set(batch_names) <= read_names | {MEMORY.name}
+                               or batch_names.count(MEMORY.name) > 1
+                               or (MEMORY.name in batch_names and MEMORY.name not in validators))
+            for index, (name, args) in enumerate(calls):
+                check_running(self.output, self.deadline)
+                row = {"request": request, "tool": name, "input": args, "before_tick": self.ticks}
+                if batch:
+                    row["call_index"] = index
+                trace_event(trace, "decision", row)
+                try:
+                    if mixed:
+                        raise RejectedAction("Independent registered reads may share one observation and one "
+                                             "memory note. Submit actions, skill updates or termination alone.")
+                    if name not in validators:
+                        raise RejectedAction(args.get("error", "Unknown or disabled tool."))
+                    invalid = next(validators[name].iter_errors(args), None)
+                    if invalid is not None:
+                        path = list(invalid.absolute_path)
+                        details = {"argument_path": path, "constraint": invalid.validator}
+                        if len(path) == 1 and path[0] in validators[name].schema.get("properties", {}):
+                            prop = validators[name].schema["properties"][path[0]]
+                            if "type" in prop:
+                                details["expected_type"] = prop["type"]
+                            if path[0] not in validators[name].schema.get("required", []):
+                                details["recovery"] = ("Use the declared JSON type for this property. "
+                                                       "If the operation permits its default, omit the property.")
+                        raise RejectedAction(invalid.message[:500], **details)
+                    first_image = len(self.attachments)
+                    result = self.dispatch(name, args, request, skills, outcome)
+                    if batch and len(self.attachments) > first_image:
+                        pictures = [replace(image, name=f"Query {index + 1} ({name}): {image.name}")
+                                    for image in self.attachments[first_image:]]
+                        self.attachments[first_image:] = pictures
+                        row["images"] = [image.name for image in pictures]
+                except RejectedAction as error:
+                    result = error.report()
+                serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                model_result = result
+                if name in read_names and isinstance(result, dict) and name != READ_QUERY_RESULT.name:
+                    if name == "inspect_geometry":
+                        self.remember_joint_inventory(args, result, self.ticks)
+                    if name in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover"):
+                        self.remember_candidates(result, name, args)
+                    timing = environment_transfer_timing(self.env) if name in (
+                        "propose_grasp", "propose_edge_grasp", "propose_functional_transfer") else None
+                    evidence = planning_evidence(name, result, remaining_ticks=self.job["max_ticks"] - self.ticks,
+                                                 query=args, native_timing=timing,
+                                                 transfer_observations=self.transfer_timing_observations)
+                    if (self.query_cache is not None and name in PLANNING_TOOLS and len(serialized) > RECEIPT_LIMIT
+                            and READ_QUERY_RESULT.name in validators):
+                        result_id = f"{self.ticks}/{request}/{index}"
+                        evidence = self.query_cache.planning_receipt(result_id, result, serialized, evidence, self.ticks)
+                        model_result = evidence
+                    if evidence:
+                        self.plan_results.append({"tool": name, "input": args, "request": request,
+                                                  **({"call_index": index} if batch else {}), **evidence})
+                row.update(after_tick=self.ticks, result=result)
+                self.record_result("result", row)
+                result_view = model_result
+                public = {**row, "result": model_result}
+                if (self.query_cache is not None and isinstance(result, dict) and "rejected" not in result
+                        and ((name == "inspect_geometry" and "bounds" in result)
+                             or (name == "fit_functional_feature" and arguments_key(args) in self.query_cache.features))):
+                    public["geometry_cached"] = True
+                elif (len(serialized) > RECEIPT_LIMIT and name != "read_skill"
+                      and not (self.query_cache is not None and name in PLANNING_TOOLS)):
+                    result_view = compact_action_receipt(result)
+                summary = {**public, "result": result_view}
+                self.history.append(summary)
+                if batch or (name in read_names and len(serialized) > RECEIPT_LIMIT):
+                    self.batch_results.append(public)
+
+
+def _run_episode(environment, policy, job, output, deadline, *, resume=None, resume_hooks=None):
+    episode = Episode(environment, policy, job, output, deadline)
+    outcome = {"status": "running"}
+    bound = job.get("instruction") is None
+    try:
+        check_running(output, deadline)
+        modes = capability_request(environment, job)
+        skills = load_skills(job.get("skills_directory"))
+        configure_tools = getattr(environment, "configure_tools", None)
+        if configure_tools is not None:
+            configure_tools([k for k, mode in modes.items() if mode])
+        if resume is None:
+            reset_args = {"deadline": deadline}
+            if accepts_instruction(environment):
+                reset_args["instruction"] = job.get("instruction")
+            episode.feedback = environment.reset(job["seed"], **reset_args)
+        else:
+            if resume_hooks is None and callable(DEFAULT_RESUME_HOOKS_FACTORY):
+                resume_hooks = DEFAULT_RESUME_HOOKS_FACTORY()
+            if not isinstance(resume_hooks, dict):
+                raise RuntimeError("resume requires environment-supplied resume_hooks")
+            source, tick = resume
+            prefix = resume_hooks["resume_boundary"](source, tick, job)
+            episode.prior_usage = prefix["prefix_model_usage"]
+            outcome.update(mode="resume", resume={"source": str(source),
+                                                  **{key: value for key, value in prefix.items() if key != "memory"}})
+            if (episode.prior_usage["api_calls"] >= job["max_api_calls"]
+                    or episode.prior_usage["reported_tokens"] >= job["max_reported_tokens"]):
+                raise RolloutLimit("original_policy_budget_exhausted_at_resume_boundary")
+            started = time.monotonic()
+            proof = resume_hooks["replay_controls"](environment, source, job, output, deadline, at_tick=tick)
+            outcome["resume"].update(verification=proof, replay_seconds=time.monotonic() - started)
+            episode.ticks = proof["applied_ticks"]
+            if proof["status"] != "finished":
+                raise ValueError(proof["reason"])
+            episode.restore_progress(source, tick, resume_hooks=resume_hooks)
+            episode.memory = prefix["memory"]
+            episode.feedback = Feedback(details={"resumed_at_tick": tick,
+                                                  "scope": "measured_replay_boundary_with_fresh_planning_state"})
+        if not (episode.feedback.terminated or episode.feedback.truncated) or job.get("instruction") is not None:
+            interface = prepare_interface(environment, job, output, modes, skills)
+            create_audit = getattr(environment, "create_gripper_audit", None)
+            if callable(create_audit):
+                episode.gripper_audit = create_audit()
+                if episode.gripper_audit is not None and resume is not None:
+                    episode.gripper_audit.restore(*resume)
+            bind_progress = getattr(environment, "bind_physical_progress", None)
+            if callable(bind_progress):
+                bind_progress(episode.progress)
+            sync_progress = getattr(environment, "sync_physical_progress", None)
+            if callable(sync_progress):
+                sync_progress(episode.progress.context())
+            if episode.resumed_placement_queries:
+                _restore_placement_queries(environment, episode.resumed_placement_queries, interface[2])
+            spec = interface[0]
+            bound = spec.evaluator_bound
+            outcome.update(instruction=spec.instruction, evaluator_bound=bound)
+        if not bound:
+            episode.feedback = replace(episode.feedback, success=None)
+        if not (episode.feedback.terminated or episode.feedback.truncated):
+            with (output / "decisions.jsonl").open("x", buffering=1) as trace:
+                physics_start = _physics_seconds(environment)
+                try:
+                    episode.run(interface, skills, outcome, trace)
+                finally:
+                    physics_end = _physics_seconds(environment)
+                    if physics_start is not None and physics_end is not None:
+                        episode.timing_seconds["physics_within_action"] = physics_end - physics_start
+        outcome.update(status="stopped" if episode.feedback.truncated else "finished", reason=episode.feedback.reason)
+    except RolloutLimit as error:
+        outcome.update(status="stopped", reason=str(error))
+        episode.feedback = Feedback(truncated=True, reason=str(error), details=episode.feedback.details)
+    except Exception as error:
+        outcome.update(status="failed", reason=str(error), error_type=type(error).__name__)
+    finally:
+        try:
+            recording = environment.finish()
+        except Exception as error:
+            recording = {"complete": False, "error": f"{type(error).__name__}: {error}"}
+    if recording.get("complete") is not True and outcome["status"] == "finished":
+        outcome["task_reason"] = outcome["reason"]
+        outcome.update(status="failed", reason="incomplete_recording")
+    if episode.gripper_audit is not None:
+        outcome["gripper_cycle_observations"] = episode.gripper_audit.report()
+    feedback, ticks = episode.feedback, episode.ticks
+    outcome.update(
+        task_success=feedback.success, feedback=asdict(feedback), actions=episode.actions,
+        physical_progress=episode.progress.context(),
+        acknowledged_ticks=ticks, environment_ticks=recording.get("native_ticks", ticks),
+        recording=recording, model_usage=policy.usage,
+        timing_seconds={**episode.timing_seconds, "read_tools": episode.query_seconds},
+        interaction_metrics={
+            "environment_read_calls": episode.read_calls,
+            "repeated_environment_reads_at_same_tick": episode.repeated_read_calls,
+            "geometry_cache_hits": episode.geometry_cache_hits,
+            "policy_calls_per_executed_group": policy.usage["api_calls"] / episode.actions if episode.actions else None,
+        },
+        candidate_success=(outcome["status"] == "finished" and feedback.success is True
+                           and ticks > 0 and recording.get("complete") is True),
+        replay_exact=None, dataset_accepted=False,
+    )
+    if resume is not None and "resume" in outcome:
+        resumed = outcome["resume"]
+        prefix_verified = resumed.get("verification", {}).get("status") == "finished"
+        outcome.update(new_actions=episode.actions, new_native_ticks=max(0, ticks - outcome["resume"]["prefix_ticks"]),
+                       total_actions=(resumed["prefix_actions"] if prefix_verified else 0) + episode.actions)
+        current = policy.usage
+        prior = resumed["prefix_model_usage"]
+        tokens = {key: current.get("tokens", {}).get(key, 0) + prior["tokens"][key] for key in prior["tokens"]}
+        outcome["total_model_usage"] = {
+            "api_calls": current["api_calls"] + prior["api_calls"], "tokens": tokens,
+            "reported_tokens": sum(tokens.values()),
+            "unknown_usage_calls": current.get("unknown_usage_calls", 0) + prior["unknown_usage_calls"]}
+    return outcome
+
+
+def run_episode(environment, policy, job, output, deadline, *, resume=None, resume_hooks=None):
+    # Kit fast shutdown can terminate the worker inside close().
+    report = output / "episode.json"
+    outcome = None
+    try:
+        outcome = _run_episode(environment, policy, job, output, deadline, resume=resume, resume_hooks=resume_hooks)
+        write_json(report, outcome)
+    finally:
+        close_policy = getattr(policy, "close", None)
+        if callable(close_policy):
+            try:
+                close_policy()
+            except Exception:
+                pass
+        try:
+            environment.close()
+        except Exception as error:
+            if outcome is None:
+                raise
+            if outcome["status"] != "failed":
+                outcome["episode_reason"] = outcome["reason"]
+                outcome["reason"] = "environment_cleanup_failed"
+            outcome.update(cleanup_error=f"{type(error).__name__}: {error}", status="failed",
+                           candidate_success=False)
+            write_json(report, outcome)
+    return outcome
