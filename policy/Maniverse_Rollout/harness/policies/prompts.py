@@ -270,6 +270,22 @@ def prepare_decision_inputs(
         if context.get("retry_plan"):
             notes.append("This attempt restarted from reset. Apply retry_plan.next_attempt.plan, "
                          "verify its proposed improvement with current observations, and remeasure old poses and IDs.")
+        if context.get("previous_attempt"):
+            prev_hints = [
+                "Previous failed attempt trajectory and video metadata are provided in `previous_attempt`, "
+                "and the previous failure cause and suggestions are in `retry_plan`."
+            ]
+            if any(getattr(t, "name", None) == "inspect_failed_video" for t in tools):
+                prev_hints.append(
+                    "You can call `inspect_failed_video` to inspect frames from the previous attempt's failed videos."
+                )
+            if any(getattr(t, "name", None) == "replay_previous_steps" for t in tools):
+                prev_hints.append(
+                    "At native_tick == 0, you can call `replay_previous_steps(up_to_step=k)` to directly replay "
+                    "already-successful prefix steps 1..k from `previous_attempt.trajectory` instead of repeating them "
+                    "from scratch, then continue with your revised actions."
+                )
+            notes.append(" ".join(prev_hints))
         if notes:
             context = {**context, "operating_notes": notes}
 

@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from inspect import Parameter, signature
 import json
 import math
+from pathlib import Path
 import time
 
 from jsonschema import Draft202012Validator
@@ -224,6 +225,184 @@ class Episode:
         self.resumed_placement_queries = {}
         self.inspected_joints = {}
         self.placement_previews = {}
+        self._prev_source_dir = None
+        self._prev_videos = {}
+        self._prev_aligned_ticks = []
+        self._prev_video_readers = {}
+        self._prev_trajectory = []
+        self._prev_context = None
+        self._resume_hooks = None
+
+    def _init_previous_attempt(self, attempt_agent):
+        if not isinstance(attempt_agent, dict):
+            return []
+        prev = attempt_agent.get("previous_attempt")
+        if not isinstance(prev, dict):
+            return []
+        raw_src = prev.get("source_dir")
+        source_dir = Path(raw_src).expanduser().resolve() if isinstance(raw_src, str) and raw_src.strip() else None
+        self._prev_source_dir = source_dir if (source_dir is not None and source_dir.is_dir()) else None
+        raw_traj = prev.get("trajectory")
+        trajectory = []
+        if isinstance(raw_traj, list):
+            for item in raw_traj:
+                if isinstance(item, dict) and isinstance(item.get("after_tick"), int) and item["after_tick"] > 0:
+                    trajectory.append(item)
+        self._prev_trajectory = trajectory
+        videos = {}
+        aligned_ticks = []
+        video_meta = {}
+        if self._prev_source_dir is not None:
+            rec_dir = self._prev_source_dir / "recording"
+            preview_dir = rec_dir / "preview_video"
+            if preview_dir.is_dir():
+                for path in sorted(preview_dir.glob("*.mp4")):
+                    if path.is_file() and path.resolve().is_relative_to(rec_dir.resolve()):
+                        videos[path.stem] = path
+            align_path = rec_dir / "alignment.json"
+            if align_path.is_file():
+                try:
+                    aligned_ticks = json.loads(align_path.read_text()).get("state_native_ticks", [])
+                except Exception:
+                    aligned_ticks = []
+            prev_vid_meta = prev.get("videos") if isinstance(prev.get("videos"), dict) else {}
+            for name in videos:
+                entry = prev_vid_meta.get(name) if isinstance(prev_vid_meta.get(name), dict) else {}
+                video_meta[name] = {
+                    "frame_count": entry.get("frame_count") or (len(aligned_ticks) if aligned_ticks else None),
+                }
+        self._prev_videos = videos
+        self._prev_aligned_ticks = aligned_ticks
+
+        extra_tools = []
+        if videos:
+            extra_tools.append(
+                Tool(
+                    "inspect_failed_video",
+                    "Inspect one frame from the previous failed attempt's recorded video by video ID and frame index.",
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["video", "frame_index"],
+                        "properties": {
+                            "video": {"enum": list(videos)},
+                            "frame_index": {"type": "integer", "minimum": 0},
+                        },
+                    },
+                )
+            )
+        can_replay = bool(
+            trajectory
+            and self._prev_source_dir is not None
+            and (self._prev_source_dir / "run.json").is_file()
+            and (self._prev_source_dir / "recording" / "manifest.json").is_file()
+        )
+        if can_replay:
+            extra_tools.append(
+                Tool(
+                    "replay_previous_steps",
+                    "At native_tick == 0, deterministically replay already-successful prefix steps 1..up_to_step from the previous attempt's recorded trajectory.",
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["up_to_step"],
+                        "properties": {
+                            "up_to_step": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": len(trajectory),
+                            }
+                        },
+                    },
+                )
+            )
+        if trajectory or video_meta:
+            self._prev_context = {
+                "videos": video_meta,
+                "trajectory": trajectory,
+                "replayable_max_step": len(trajectory) if can_replay else 0,
+            }
+        return extra_tools
+
+    def _close_previous_video_readers(self):
+        for reader in self._prev_video_readers.values():
+            try:
+                reader.close()
+            except Exception:
+                pass
+        self._prev_video_readers.clear()
+
+    def _inspect_previous_video(self, args):
+        from .postmortem import ReferenceVideo
+        video_id = args["video"]
+        if video_id not in self._prev_videos:
+            raise RejectedAction("unknown_previous_video", video=video_id)
+        reader = self._prev_video_readers.get(video_id)
+        if reader is None:
+            reader = self._prev_video_readers[video_id] = ReferenceVideo(self._prev_videos[video_id])
+        result = reader.query({"frame_index": int(args["frame_index"])})
+        index = result.data["frame_index"]
+        data = {
+            "video": video_id,
+            "frame_index": index,
+            "time_seconds": result.data["time_seconds"],
+        }
+        if len(self._prev_aligned_ticks) == reader.frame_count:
+            data["native_tick"] = self._prev_aligned_ticks[index]
+        from .contracts import Image
+        self.attachments.append(Image(f"prev_{video_id}:{index}", result.images[0].jpeg))
+        return data
+
+    def _replay_previous_steps(self, args):
+        if self.ticks > 0:
+            raise RejectedAction("replay_previous_steps_only_at_tick_0", current_tick=self.ticks)
+        up_to_step = int(args["up_to_step"])
+        if not 1 <= up_to_step <= len(self._prev_trajectory):
+            raise RejectedAction("invalid_replay_step", up_to_step=up_to_step, max_step=len(self._prev_trajectory))
+        if self._prev_source_dir is None:
+            raise RejectedAction("previous_attempt_unavailable")
+        hooks = self._resume_hooks
+        if hooks is None and callable(DEFAULT_RESUME_HOOKS_FACTORY):
+            hooks = self._resume_hooks = DEFAULT_RESUME_HOOKS_FACTORY()
+        replay_fn = hooks.get("replay_prefix_live") if isinstance(hooks, dict) else None
+        if not callable(replay_fn):
+            raise RejectedAction("replay_prefix_live_unavailable")
+        stop_tick = int(self._prev_trajectory[up_to_step - 1]["after_tick"])
+        try:
+            res = replay_fn(self.env, self._prev_source_dir, stop_tick, self.deadline, self.output)
+        except Exception as error:
+            raise RejectedAction("replay_previous_steps_failed", detail=str(error)[:400]) from error
+        applied_ticks = int(res.get("applied_ticks") or 0)
+        self.ticks = applied_ticks
+        self.actions += up_to_step
+        self.failed_moves.clear()
+        self.reads_at_tick.clear()
+        self.plan_results.clear()
+        if self.query_cache is not None:
+            self.query_cache.clear()
+        self.placement_previews.clear()
+        try:
+            self.restore_progress(self._prev_source_dir, applied_ticks, resume_hooks=hooks)
+            sync_progress = getattr(self.env, "sync_physical_progress", None)
+            if callable(sync_progress):
+                sync_progress(self.progress.context())
+            if self.gripper_audit is not None:
+                self.gripper_audit.restore(self._prev_source_dir, applied_ticks)
+        except Exception:
+            pass
+        if res.get("task_success"):
+            self.feedback = Feedback(terminated=True, success=True, reason="native_task_success")
+        elif res.get("terminated"):
+            self.feedback = Feedback(terminated=True, success=False, reason="native_terminated_during_replay")
+        else:
+            self.feedback = Feedback(details={"replayed_steps": up_to_step, "replayed_ticks": applied_ticks})
+        return {
+            "replayed_steps": up_to_step,
+            "applied_ticks": applied_ticks,
+            "native_tick": self.ticks,
+            "task_success": bool(res.get("task_success")),
+            "note": "Replayed previous steps; re-inspect current observation before submitting new actions.",
+        }
 
     def remember_joint_inventory(self, args, result, tick):
         label = args.get("label")
@@ -577,6 +756,10 @@ class Episode:
             return self.skill
         if name == READ_QUERY_RESULT.name and self.query_cache is not None:
             return self.query_cache.read(args["result_id"])
+        if name == "inspect_failed_video" and self._prev_videos:
+            return self._inspect_previous_video(args)
+        if name == "replay_previous_steps" and self._prev_trajectory:
+            return self._replay_previous_steps(args)
         if skills and name == "update_skill":
             try:
                 receipt = apply_skill_update(self.job["skills_directory"], skills, args, self.skill_failures, self.output)
@@ -606,9 +789,17 @@ class Episode:
 
     def run(self, interface, skills, outcome, trace):
         self.spec, tools, validators = interface
+        tools = list(tools)
+        validators = dict(validators)
         self.trace = trace
         agent_file = self.output / "attempt_agent.json"
         attempt_agent = json.loads(agent_file.read_text()) if agent_file.is_file() else None
+        extra_prev_tools = self._init_previous_attempt(attempt_agent)
+        for extra_tool in extra_prev_tools:
+            if extra_tool.name not in validators:
+                Draft202012Validator.check_schema(extra_tool.schema)
+                tools.append(extra_tool)
+                validators[extra_tool.name] = Draft202012Validator(extra_tool.schema)
         retry_plan = compact_retry_plan(attempt_agent)
         if (attempt_agent and attempt_agent.get("next_attempt") is not None
                 and attempt_agent["next_attempt"].get("decision") == "retry"
@@ -622,6 +813,8 @@ class Episode:
             read_names.add(READ_QUERY_RESULT.name)
         if skills:
             read_names.add("read_skill")
+        if "inspect_failed_video" in validators:
+            read_names.add("inspect_failed_video")
         while not (self.feedback.terminated or self.feedback.truncated):
             check_running(self.output, self.deadline)
             if self.ticks >= self.job["max_ticks"]:
@@ -644,6 +837,8 @@ class Episode:
                                skill_failures=list(self.skill_failures.values())[-8:])
             if retry_plan is not None:
                 context["retry_plan"] = retry_plan
+            if self._prev_context is not None:
+                context["previous_attempt"] = self._prev_context
             if self.batch_results:
                 context["query_results"] = self.batch_results
                 previous = self.batch_results[0]["request"]
@@ -804,6 +999,7 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
                 try:
                     episode.run(interface, skills, outcome, trace)
                 finally:
+                    episode._close_previous_video_readers()
                     physics_end = _physics_seconds(environment)
                     if physics_start is not None and physics_end is not None:
                         episode.timing_seconds["physics_within_action"] = physics_end - physics_start
