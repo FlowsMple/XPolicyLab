@@ -253,6 +253,8 @@ class _PersistentAgySession:
         self.turns_completed = 0
         self.tools_digest: str | None = None
         self.conversation_id: str | None = None
+        self.last_usage: dict[str, int] | None = None
+        self.last_usage_conversation_id: str | None = None
         self._closed = False
 
         schema_path = self.session_dir / "response_schema.json"
@@ -296,6 +298,23 @@ class _PersistentAgySession:
 
     def recent_stderr(self) -> str:
         return "\n".join(self._stderr_lines).strip()
+
+    def consume_usage(self, raw_usage: dict[str, int], conversation_id: str | None) -> dict[str, int]:
+        """Convert agy stream-json session-cumulative usage into a per-turn delta."""
+        prev = self.last_usage
+        cid = conversation_id or self.conversation_id
+        same_conv = (
+            self.last_usage_conversation_id is None
+            or cid is None
+            or self.last_usage_conversation_id == cid
+        )
+        if prev is not None and same_conv and all(raw_usage[k] >= prev[k] for k in USAGE_FIELDS):
+            delta = {k: raw_usage[k] - prev[k] for k in USAGE_FIELDS}
+        else:
+            delta = dict(raw_usage)
+        self.last_usage = dict(raw_usage)
+        self.last_usage_conversation_id = cid
+        return delta
 
     def send_turn(self, prompt: str, *, timeout: float) -> dict[str, Any]:
         if not self.alive or self._proc.stdin is None:
@@ -551,6 +570,7 @@ class AntigravityCLIPolicy:
             and set(tool_names) <= main_session.schema_tool_names
         )
 
+        active_session: _PersistentAgySession | None = None
         if not self.persistent or (prepared.is_checkpoint and not use_inline_cp):
             session_mode = "oneshot" if not self.persistent else "oneshot_isolated"
             envelope = self._run_oneshot(
@@ -560,6 +580,7 @@ class AntigravityCLIPolicy:
         elif use_inline_cp:
             assert self._main_key is not None and main_session is not None
             session_mode = "persistent_inline"
+            active_session = main_session
             envelope = self._run_persistent(
                 self._main_key, main_session, prepared.system, prepared.context, images, tool_defs, tool_names,
                 is_checkpoint_inline=True, api_path=api_path, deadline=deadline, started=started,
@@ -586,26 +607,35 @@ class AntigravityCLIPolicy:
                 if self._main_key is None or prepared.base_system == SYSTEM:
                     self._main_key = key
                 session_mode = "persistent"
+                active_session = session
                 envelope = self._run_persistent(
                     key, session, prepared.system, prepared.context, images, tool_defs, tool_names,
                     is_checkpoint_inline=False, api_path=api_path, deadline=deadline, started=started,
                     mode=mode, session_mode=session_mode,
                 )
 
-        usage = normalize_usage(envelope.get("usage"))
-        if usage is not None:
+        raw_usage = normalize_usage(envelope.get("usage"))
+        turn_usage = (
+            active_session.consume_usage(raw_usage, envelope.get("conversation_id"))
+            if (raw_usage is not None and active_session is not None)
+            else raw_usage
+        )
+        if turn_usage is not None:
             for k in USAGE_FIELDS:
-                self.tokens[k] += usage[k]
+                self.tokens[k] += turn_usage[k]
             self.unknown_usage -= 1
 
         status = str(envelope.get("status", "")).upper()
-        write_json(api_path, {
+        receipt: dict[str, Any] = {
             "status": "response" if (not status or status == "SUCCESS") else f"cli_{status.lower()}",
             "provider": "antigravity_cli", "mode": mode, "session_mode": session_mode,
             "seconds": time.monotonic() - started, "requested_model": self.model, "model": self.model,
             "conversation_id": envelope.get("conversation_id"), "num_turns": envelope.get("num_turns"),
-            "usage": usage,
-        })
+            "usage": turn_usage,
+        }
+        if active_session is not None and raw_usage is not None:
+            receipt["session_cumulative_usage"] = raw_usage
+        write_json(api_path, receipt)
         if status and status != "SUCCESS":
             raise RetryablePolicyError("api_incomplete_response")
 
