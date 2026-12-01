@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import subprocess
 import time
 
 from jsonschema import Draft202012Validator
@@ -60,36 +61,90 @@ DECISION = Tool("finish_postmortem", "Submit one evidence-based disposition for 
 
 
 class _CV2VideoReader:
-    """Self-contained fallback MP4 frame reader when no host ReferenceVideo factory is injected."""
+    """Self-contained fallback MP4 frame reader with ffprobe/ffmpeg fallback for headless workers."""
 
     def __init__(self, path):
-        import cv2
-
-        self._cv2 = cv2
-        self._cap = cv2.VideoCapture(str(path))
-        if not self._cap.isOpened():
+        self.path = Path(path).expanduser().resolve()
+        if not self.path.is_file():
             raise OSError(f"cannot open video: {path}")
-        self.frame_count = max(1, int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
-        self.fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        self._cv2 = None
+        self._cap = None
+        try:
+            import cv2
+        except ImportError:
+            cv2 = None
+        if cv2 is not None:
+            cap = cv2.VideoCapture(str(self.path))
+            if cap.isOpened():
+                count = int(round(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                if count >= 1 and fps > 0:
+                    self._cv2 = cv2
+                    self._cap = cap
+                    self.frame_count = count
+                    self.fps = fps
+                    return
+            cap.release()
+        self.frame_count, self.fps = self._probe_ffprobe()
+        if self.frame_count < 1 or self.fps <= 0:
+            raise OSError(f"cannot open video: {path}")
+
+    def _probe_ffprobe(self):
+        command = [
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+            "-show_entries", "stream=nb_read_frames,r_frame_rate",
+            "-of", "default=noprint_wrappers=1", str(self.path),
+        ]
+        try:
+            output = subprocess.check_output(command, text=True, stderr=subprocess.STDOUT, timeout=10)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            raise OSError(f"cannot open video: {self.path}") from error
+        values = {}
+        for row in output.splitlines():
+            key, _, value = row.partition("=")
+            values[key] = value
+        numerator, _, denominator = values.get("r_frame_rate", "0/1").partition("/")
+        denominator_value = float(denominator or 0)
+        fps = float(numerator) / denominator_value if denominator_value > 0 else 25.0
+        return int(values.get("nb_read_frames", 0) or 0), fps
+
+    def _read_ffmpeg(self, index):
+        command = [
+            "ffmpeg", "-v", "error", "-i", str(self.path),
+            "-vf", f"select=eq(n\\,{index})",
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-",
+        ]
+        try:
+            jpeg = subprocess.check_output(command, stderr=subprocess.STDOUT, timeout=30)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            raise OSError(f"failed to decode frame {index}") from error
+        if not jpeg:
+            raise OSError(f"failed to decode frame {index}")
+        return jpeg
 
     def query(self, arguments):
         index = int(arguments["frame_index"])
         if not 0 <= index < self.frame_count:
             raise RejectedAction("frame_index_out_of_range", frame_count=self.frame_count)
-        self._cap.set(self._cv2.CAP_PROP_POS_FRAMES, index)
-        ok, frame = self._cap.read()
-        if not ok or frame is None:
-            raise OSError(f"failed to decode frame {index}")
-        ok, buf = self._cv2.imencode(".jpg", frame)
-        if not ok:
-            raise OSError(f"failed to encode frame {index}")
+        jpeg = None
+        if self._cap is not None and self._cv2 is not None:
+            self._cap.set(self._cv2.CAP_PROP_POS_FRAMES, index)
+            ok, frame = self._cap.read()
+            if ok and frame is not None:
+                ok, buf = self._cv2.imencode(".jpg", frame)
+                if ok:
+                    jpeg = bytes(buf)
+        if jpeg is None:
+            jpeg = self._read_ffmpeg(index)
         return ToolResult(
             {"frame_index": index, "time_seconds": round(index / self.fps, 4) if self.fps > 0 else 0.0},
-            (Image(f"frame_{index}", bytes(buf)),),
+            (Image(f"frame_{index}", jpeg),),
         )
 
     def close(self):
-        self._cap.release()
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
 
 
 ReferenceVideo = _CV2VideoReader

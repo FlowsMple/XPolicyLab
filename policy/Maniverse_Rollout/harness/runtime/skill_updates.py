@@ -1,8 +1,11 @@
-"""Apply evidence-backed skill revisions from a live or recorded rollout."""
+"""Record evidence-backed skill failure revisions into the failure experience library."""
 import argparse
+from datetime import datetime
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 from tempfile import NamedTemporaryFile
@@ -14,13 +17,35 @@ from .skills import load_skills, parse_skill, skill_catalog, skill_directory_loc
 
 
 LESSON_FIELDS = {"condition": "适用条件", "cause": "原因判断", "correction": "修正动作", "verification": "验证方法"}
+FAILURE_EXPERIENCES_DIR = "failure_experiences"
+
+
+def _safe_slug(value):
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", str(value)).strip("-") or "failure"
+
+
+def _format_experience_document(name, target_skill_file, failure_id, lesson, source, recorded_at):
+    return (
+        "---\n"
+        f"skill: {name}\n"
+        f"failure_id: {failure_id}\n"
+        f"recorded_at: {recorded_at}\n"
+        "status: pending_manual_review\n"
+        f"target_skill_file: {target_skill_file}\n"
+        "---\n\n"
+        f"### 失败修订 `{failure_id}`\n\n"
+        f"{lesson}\n"
+        f"- **失败证据** {source}\n"
+    )
 
 
 def update_skill_tool(skills):
     fields = {"name": {"type": "string", "enum": list(skills)}, "failure_id": {"type": "string", "minLength": 1}}
     fields.update({key: {"type": "string", "minLength": 1, "maxLength": 500, "description": label}
                    for key, label in LESSON_FIELDS.items()})
-    return Tool("update_skill", "Append one reusable correction for a recorded failure. Submit this tool alone.",
+    return Tool("update_skill",
+                "Record one reusable failure-experience note in the failure experience library for later manual "
+                "skill review. Does not edit skill files directly. Submit this tool alone.",
                 {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False})
 
 
@@ -80,7 +105,7 @@ def recorded_failures(run):
 
 
 def apply_skill_update(directory, skills, args, failures, run):
-    """Append to the latest on-disk note atomically and refresh this episode's copy."""
+    """Record a new failure-experience document atomically without mutating SKILL.md."""
     invalid = next(Draft202012Validator(update_skill_tool(skills).schema).iter_errors(args), None)
     if invalid:
         raise RejectedAction("invalid_skill_update", detail=invalid.message[:300])
@@ -105,25 +130,74 @@ def apply_skill_update(directory, skills, args, failures, run):
         if current["name"] != name:
             raise RejectedAction("skill_identity_changed")
         before = current["sha256"]
-        already_saved = f"\n{lesson}\n- **失败证据** " in "\n" + current["text"]
+        experiences_root = root / FAILURE_EXPERIENCES_DIR
+        if experiences_root.is_symlink():
+            raise RejectedAction("skill_update_outside_library")
+        target_dir = experiences_root / path.parent.name
+        if target_dir.is_symlink():
+            raise RejectedAction("skill_update_outside_library")
+        if experiences_root.exists() and not experiences_root.resolve(strict=True).is_relative_to(root):
+            raise RejectedAction("skill_update_outside_library")
+        if target_dir.exists() and not target_dir.resolve(strict=True).is_relative_to(root):
+            raise RejectedAction("skill_update_outside_library")
+
+        lesson_marker = f"\n{lesson}\n- **失败证据** "
+        doc_path = None
+        experience_sha256 = None
+        already_saved = lesson_marker in "\n" + current["text"]
+        if not already_saved and target_dir.is_dir():
+            for existing_doc in sorted(target_dir.glob("*.md")):
+                if existing_doc.is_symlink() or not existing_doc.is_file():
+                    continue
+                if lesson_marker in "\n" + existing_doc.read_text(encoding="utf-8"):
+                    already_saved = True
+                    doc_path = existing_doc
+                    experience_sha256 = sha256(existing_doc.read_bytes()).hexdigest()
+                    break
+
         if not already_saved:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            if not target_dir.resolve(strict=True).is_relative_to(root):
+                raise RejectedAction("skill_update_outside_library")
             source = json.dumps({"run": str(run.resolve()), **evidence}, ensure_ascii=False)
-            revision = f"### 失败修订 `{args['failure_id']}`\n\n{lesson}\n- **失败证据** {source}\n"
-            updated = raw + (b"\n" if raw.endswith(b"\n") else b"\n\n") + revision.encode()
+            now = datetime.now().astimezone()
+            recorded_at = now.isoformat(timespec="seconds")
+            stamp = now.strftime("%Y%m%d_%H%M%S")
+            digest = sha256(f"{lesson}\n{source}".encode("utf-8")).hexdigest()[:8]
+            base_stem = f"{stamp}_{_safe_slug(args['failure_id'])}_{digest}"
+            doc_path = target_dir / f"{base_stem}.md"
+            suffix = 2
+            while doc_path.exists():
+                doc_path = target_dir / f"{base_stem}_{suffix}.md"
+                suffix += 1
+            document = _format_experience_document(
+                name, current["file"], args["failure_id"], lesson, source, recorded_at
+            ).encode("utf-8")
             temp_path = None
             try:
-                with NamedTemporaryFile(dir=path.parent, prefix=".skill-", delete=False) as stream:
+                with NamedTemporaryFile(dir=target_dir, prefix=".experience-", delete=False) as stream:
                     temp_path = Path(stream.name)
                     os.fchmod(stream.fileno(), stat.S_IMODE(path.stat().st_mode))
-                    stream.write(updated)
-                os.replace(temp_path, path)
+                    stream.write(document)
+                os.replace(temp_path, doc_path)
             finally:
                 if temp_path is not None:
                     temp_path.unlink(missing_ok=True)
-            current = parse_skill(path, updated)
+            experience_sha256 = sha256(document).hexdigest()
+
         skills[name] = current
-        return {"name": name, "failure_id": args["failure_id"], "status": "already_saved" if already_saved else "updated",
-                "previous_sha256": before, "sha256": current["sha256"]}
+        receipt = {
+            "name": name,
+            "failure_id": args["failure_id"],
+            "status": "already_saved" if already_saved else "recorded",
+            "skill_modified": False,
+            "experience_file": str(doc_path.relative_to(root)) if doc_path is not None else None,
+            "previous_sha256": before,
+            "sha256": current["sha256"],
+        }
+        if experience_sha256 is not None:
+            receipt["experience_sha256"] = experience_sha256
+        return receipt
 
 
 def main(argv=None):
