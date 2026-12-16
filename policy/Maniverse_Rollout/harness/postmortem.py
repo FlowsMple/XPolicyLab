@@ -158,7 +158,7 @@ def _evidence(source, report, failures=None):
                     break
                 row = json.loads(line)
                 if row.get("event") in ("result", "group_result") and row["after_tick"] > row["before_tick"]:
-                    if row.get("tool") == "submit_trajectory":
+                    if row.get("tool") in ("submit_trajectory", "replay_previous_steps"):
                         continue
                     receipt = row.get("result") or {}
                     fields = ("arrived", "interrupted", "reason", "applied_ticks", "measured_tool_pose",
@@ -167,11 +167,15 @@ def _evidence(source, report, failures=None):
                     actions.append({"before_tick": row["before_tick"], "after_tick": row["after_tick"],
                                     "command": row.get("actions", row.get("input")),
                                     "receipt": {key: receipt[key] for key in fields if key in receipt}})
-    if trace.is_file():
-        history = previous_record(source)
-        for key in ("measured", "rejections"):
-            if history[key]:
-                evidence[key] = history[key]
+        try:
+            history = previous_record(source)
+        except (OSError, KeyError, TypeError, ValueError):
+            # A detached recording can still be reviewed from its own video and local receipts.
+            evidence["history_unavailable"] = "Previous action history could not be verified."
+        else:
+            for key in ("measured", "rejections"):
+                if history[key]:
+                    evidence[key] = history[key]
     if actions:
         evidence["recent_actions"] = actions[-5:]
     memory = _json(source / "memory.json")

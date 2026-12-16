@@ -5,10 +5,11 @@ import math
 
 RECEIPT_LIMIT = 6000
 _FIRST = (
-    "pending_discarded", "pending_discard_reason", "pending_preflight", "checkpoint", "effect",
+    "pending_discarded", "pending_discard_reason", "pending_preflight", "checkpoint", "effect", "shared_carry", "carry_guard",
     "expectation_for_next_observation", "settled_hold_ticks_skipped", "confirmed_collision_pairs",
     "interrupted", "rejected", "failed_stage", "reason", "arrived", "released", "detached",
-    "independent_lift_confirmed", "joint", "target", "position", "arm", "label", "applied_ticks",
+    "independent_lift_confirmed", "lift_probe", "requested_lift_m", "minimum_lift_m",
+    "joint", "target", "position", "arm", "label", "applied_ticks",
     "relative_pose", "relative_poses", "joint_replan", "frame", "measured_translation_m", "measured_rotation_vector_rad",
     "measured_tool_pose", "measured_opening", "measured_release_opening", "object_lift_m",
     "loaded_fingers", "remaining_finger_contacts", "supporting_actors", "recovery", "rejection",
@@ -66,7 +67,7 @@ def _bounded(value, budget):
             if room < 64:
                 continue
             # Reserve space for several independent outcomes, including recovery instructions.
-            cap = 850 if key in ("arms", "relative_poses", "recovery", "rejection", "effect", "pending_preflight") else 420
+            cap = 850 if key in ("arms", "relative_poses", "recovery", "rejection", "effect", "shared_carry", "pending_preflight") else 420
             result[key] = _bounded(value[key], min(room, cap))
         return result
     return "value exceeds summary budget"

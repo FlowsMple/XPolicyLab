@@ -19,7 +19,7 @@ from .contracts import (
 )
 from .runtime.action_receipt import RECEIPT_LIMIT, compact_action_receipt, resolved_pose_actions
 from .runtime.progress import PhysicalProgress
-from .runtime.experience import previous_record, stage_budget
+from .runtime.experience import previous_record, stage_budget, step_index
 from .runtime.query_context import (
     CurrentTickQueries, PLANNING_TOOLS, READ_QUERY_RESULT, arguments_key,
     planning_evidence, visible_plans, visible_rows,
@@ -234,6 +234,8 @@ class Episode:
         self._branch_steps = {}
         self._prev_context = None
         self._resume_hooks = None
+        self.live_prefix = None
+        self._validators = {}
         self.preview_validator = None
         self.last_action_kind = None
         self.timed_ticks = 0
@@ -254,14 +256,12 @@ class Episode:
             except (OSError, ValueError, KeyError, TypeError):
                 # A malformed optional history must not prevent a fresh start.
                 evidence = {}
-        raw_traj = prev.get("trajectory")
-        if not raw_traj:
-            raw_traj = evidence.get("trajectory")
+        raw_traj = evidence.get("trajectory") or prev.get("trajectory")
         trajectory = []
         if isinstance(raw_traj, list):
             for item in raw_traj:
                 if isinstance(item, dict) and isinstance(item.get("after_tick"), int) and item["after_tick"] > 0:
-                    trajectory.append(item)
+                    trajectory.append({**item, "step": len(trajectory) + 1})
         self._prev_trajectory = trajectory
         videos = {}
         aligned_ticks = []
@@ -289,6 +289,15 @@ class Episode:
         self._prev_aligned_ticks = aligned_ticks
 
         extra_tools = []
+        if trajectory:
+            extra_tools.append(Tool(
+                "read_previous_steps",
+                "Read up to eight consecutive previous-attempt action groups with commands and measured receipts "
+                "by 1-based step. Previous candidate IDs cannot be reused.",
+                {"type": "object", "additionalProperties": False, "required": ["start_step"],
+                 "properties": {"start_step": {"type": "integer", "minimum": 1, "maximum": len(trajectory)},
+                                "count": {"type": "integer", "minimum": 1, "maximum": 8}}},
+            ))
         if videos:
             extra_tools.append(
                 Tool(
@@ -356,7 +365,8 @@ class Episode:
         if trajectory or video_meta or evidence.get("measured") or evidence.get("rejections"):
             self._prev_context = {
                 "videos": video_meta,
-                "trajectory": trajectory,
+                "step_count": len(trajectory),
+                "step_index": step_index(trajectory),
                 **{key: evidence[key] for key in ("measured", "rejections") if evidence.get(key)},
                 "replayable_max_step": max(self._branch_steps, default=len(trajectory)) if can_replay else 0,
                 **branch_status,
@@ -392,7 +402,7 @@ class Episode:
         self.attachments.append(Image(f"prev_{video_id}:{index}", result.images[0].jpeg))
         return data
 
-    def _replay_previous_steps(self, args):
+    def _replay_previous_steps(self, args, request):
         if self.ticks > 0:
             raise RejectedAction("replay_previous_steps_only_at_tick_0", current_tick=self.ticks)
         up_to_step = int(args["up_to_step"])
@@ -409,6 +419,9 @@ class Episode:
         stop_tick = int(self._prev_trajectory[up_to_step - 1]["after_tick"])
         if self._branch_steps and up_to_step not in self._branch_steps:
             raise RejectedAction("unverified_branch_point", up_to_step=up_to_step)
+        point = self._branch_steps.get(up_to_step)
+        if point and point.get("prefix_actions", up_to_step) != up_to_step:
+            raise RejectedAction("inconsistent_previous_history", up_to_step=up_to_step)
         if stop_tick >= self.job["max_ticks"]:
             raise RejectedAction("insufficient_prefix_budget", prefix_ticks=stop_tick)
         try:
@@ -428,6 +441,8 @@ class Episode:
         if verification.get("status") != "failed":
             try:
                 self.restore_progress(self._prev_source_dir, applied_ticks, resume_hooks=hooks)
+                if self.resumed_placement_queries:
+                    _restore_placement_queries(self.env, self.resumed_placement_queries, self._validators)
                 sync_progress = getattr(self.env, "sync_physical_progress", None)
                 if callable(sync_progress):
                     sync_progress(self.progress.context())
@@ -435,6 +450,12 @@ class Episode:
                     self.gripper_audit.restore(self._prev_source_dir, applied_ticks)
             except Exception as error:
                 verification.update(status="failed", reason=f"restore_progress failed: {error}"[:240])
+        if verification.get("status") == "finished" and res.get("live_prefix"):
+            prefix = res["live_prefix"]
+            if prefix["prefix_ticks"] != applied_ticks or prefix["prefix_actions"] != self.actions:
+                verification.update(status="failed", reason="Replay history and physical prefix disagree")
+            else:
+                self.live_prefix = {**prefix, "request": request}
         if verification.get("status") == "failed":
             self.feedback = Feedback(terminated=True, success=False, reason="prefix_verification_failed",
                                      details={"reason": verification.get("reason")})
@@ -844,10 +865,14 @@ class Episode:
             return self.skill
         if name == READ_QUERY_RESULT.name and self.query_cache is not None:
             return self.query_cache.read(args["result_id"])
+        if name == "read_previous_steps" and self._prev_trajectory:
+            start = args["start_step"] - 1
+            steps = self._prev_trajectory[start:start + args.get("count", 4)]
+            return {"steps": steps, "step_count": len(self._prev_trajectory)}
         if name == "inspect_failed_video" and self._prev_videos:
             return self._inspect_previous_video(args)
         if name == "replay_previous_steps" and self._prev_trajectory:
-            return self._replay_previous_steps(args)
+            return self._replay_previous_steps(args, request)
         if skills and name == "update_skill":
             try:
                 receipt = apply_skill_update(self.job["skills_directory"], skills, args, self.skill_failures, self.output)
@@ -879,7 +904,7 @@ class Episode:
         self.spec, tools, validators = interface
         self.preview_validator = validators.get("preview_motion")
         tools = list(tools)
-        validators = dict(validators)
+        self._validators = validators = dict(validators)
         self.trace = trace
         agent_file = self.output / "attempt_agent.json"
         attempt_agent = json.loads(agent_file.read_text()) if agent_file.is_file() else None
@@ -902,12 +927,14 @@ class Episode:
             read_names.add(READ_QUERY_RESULT.name)
         if skills:
             read_names.add("read_skill")
-        if "inspect_failed_video" in validators:
-            read_names.add("inspect_failed_video")
+        read_names.update({"inspect_failed_video", "read_previous_steps"} & validators.keys())
         while not (self.feedback.terminated or self.feedback.truncated):
             check_running(self.output, self.deadline)
             if self.ticks >= self.job["max_ticks"]:
                 raise RolloutLimit("environment_step_budget")
+            if self.ticks and "replay_previous_steps" in validators:
+                del validators["replay_previous_steps"]
+                tools = [tool for tool in tools if tool.name != "replay_previous_steps"]
             observation = self.observe()
             context = {"task": self.spec.instruction, "observation_spec": self.spec.observation,
                        "observation": observation.state, "feedback": asdict(self.feedback),
@@ -930,7 +957,9 @@ class Episode:
             if retry_plan is not None:
                 context["retry_plan"] = retry_plan
             if self._prev_context is not None:
-                context["previous_attempt"] = self._prev_context
+                context["previous_attempt"] = (self._prev_context if not self.ticks else {
+                    key: self._prev_context[key] for key in ("videos", "step_count")
+                })
             if self.batch_results:
                 context["query_results"] = self.batch_results
                 previous = self.batch_results[0]["request"]
@@ -1111,12 +1140,15 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
             recording = environment.finish()
         except Exception as error:
             recording = {"complete": False, "error": f"{type(error).__name__}: {error}"}
+    if "quality" in recording:
+        outcome["quality"] = recording.pop("quality")
     if recording.get("complete") is not True and outcome["status"] == "finished":
         outcome["task_reason"] = outcome["reason"]
         outcome.update(status="failed", reason="incomplete_recording", failure_stage="recording")
     if episode.gripper_audit is not None:
         outcome["gripper_cycle_observations"] = episode.gripper_audit.report()
     feedback, ticks = episode.feedback, episode.ticks
+    new_actions = episode.actions - (episode.live_prefix or {}).get("prefix_actions", 0)
     outcome.update(
         task_success=feedback.success, feedback=asdict(feedback), actions=episode.actions,
         physical_progress=episode.progress.context(),
@@ -1127,12 +1159,16 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
             "environment_read_calls": episode.read_calls,
             "repeated_environment_reads_at_same_tick": episode.repeated_read_calls,
             "geometry_cache_hits": episode.geometry_cache_hits,
-            "policy_calls_per_executed_group": policy.usage["api_calls"] / episode.actions if episode.actions else None,
+            "policy_calls_per_executed_group": policy.usage["api_calls"] / new_actions if new_actions else None,
         },
         candidate_success=(outcome["status"] == "finished" and feedback.success is True
                            and ticks > 0 and recording.get("complete") is True),
         replay_exact=None, dataset_accepted=False,
     )
+    if episode.live_prefix is not None:
+        prefix = episode.live_prefix
+        outcome.update(live_prefix=prefix, new_actions=new_actions,
+                       new_native_ticks=ticks - prefix["prefix_ticks"], total_actions=episode.actions)
     if resume is not None and "resume" in outcome:
         resumed = outcome["resume"]
         prefix_verified = resumed.get("verification", {}).get("status") == "finished"

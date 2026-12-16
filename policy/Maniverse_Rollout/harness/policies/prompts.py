@@ -283,9 +283,13 @@ def prepare_decision_inputs(
                          "short probes, remeasure poses and never reuse previous candidate IDs.")
         if context.get("previous_attempt"):
             prev_hints = [
-                "Previous failed attempt trajectory and video metadata are provided in `previous_attempt`, "
-                "and the previous failure cause and suggestions are in `retry_plan`."
+                "previous_attempt summarizes the earlier recording. Check retry_plan for failure hypotheses."
             ]
+            if any(getattr(t, "name", None) == "read_previous_steps" for t in tools):
+                prev_hints.append(
+                    "Use read_previous_steps(start_step=k, count=n) to inspect previous commands and receipts. "
+                    "Step numbers are 1-based. Never reuse previous candidate IDs."
+                )
             if any(getattr(t, "name", None) == "inspect_failed_video" for t in tools):
                 prev_hints.append(
                     "You can call `inspect_failed_video` to inspect frames from the previous attempt's failed videos."

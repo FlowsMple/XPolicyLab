@@ -124,7 +124,7 @@ class CurrentTickQueries:
                   "terminal_hand_clearance")
         if "preview_motion_input" in result and "geometry" in result:
             summary.update({k: result[k] for k in ("geometry", "friction", "support_label", "opening",
-                                                   "preview_motion_input", "mass_kg", "filtered") if k in result})
+                                                   "preview_motion_input", "effect_template", "mass_kg", "filtered") if k in result})
             fields += ("kind", "expected_link", "contact_env_m", "contact_tool_m", "clearance_lower_bound_m",
                        "estimate", "steps", "retreat_env", "push_env")
         for key in ("candidate", "candidates", "partial_candidates", "pickup_only_candidates"):
@@ -216,14 +216,16 @@ def planning_evidence(name, result, *, remaining_ticks=None, query=None, native_
         evidence["held_landing_comparison"] = result["held_landing_comparison"]
     if name == "propose_edge_grasp" and result.get("cross_page_preview"):
         evidence["cross_page_preview"] = result["cross_page_preview"]
+    if name in ("propose_grasp", "propose_hand_grasp", "propose_edge_grasp") and result.get("preview_motion_input"):
+        evidence["preview_motion_input"] = result["preview_motion_input"]
     if name == "propose_support_motion":
-        evidence.update({key: result[key] for key in ("geometry", "friction", "preview_motion_input") if key in result})
+        evidence.update({key: result[key] for key in ("geometry", "friction", "preview_motion_input", "effect_template") if key in result})
     if name == "preview_motion":
         evidence.update({key: result[key] for key in ("feasible", "motion_ticks", "rejection") if key in result})
         if "recommended_candidate_id" in result:
             evidence["recommended_candidate_id"] = result["recommended_candidate_id"]
             evidence["motion_options"] = [
-                {key: row[key] for key in ("id", "submitted_id", "input_index", "feasible", "motion_ticks", "rejection", "actions") if key in row}
+                {key: row[key] for key in ("id", "submitted_id", "input_index", "feasible", "motion_ticks", "rejection", "actions", "retained_for_same_tick_submission") if key in row}
                 for row in result.get("candidates", [])[:4] if isinstance(row, dict)]
     if name == "assess_grasp":
         evidence.update({key: result[key] for key in ("accepted", "width_mm", "width_measured",
