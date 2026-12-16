@@ -163,6 +163,16 @@ def operating_notes(context, tools):
     tick = context.get("native_tick", context.get("observation", {}).get("native_tick"))
     fresh_lift = has_fresh_lift(progress, tick)
     notes = []
+    if "propose_support_motion" in by_name:
+        notes.append("When a thin object lies flush or direct grasps are blocked, use propose_support_motion. "
+                     "Check the predicted contact, exposed edge, wrist clearance and retreat before a short probe. "
+                     "Preview the approach separately. A predicted motion still needs physical verification.")
+    if move and "expected_effect" in move.schema.get("properties", {}):
+        notes.append("For a slide or extraction use expected_effect on a single raw pose with a target label, "
+                     "stationary reference and explicit progress direction. Use segment_mm only once aligned. "
+                     "Compare effect.progress_mm and reference drift with the intended change. "
+                     "On reference_disturbed stop and remeasure. Do not confirm contact with unintended fixtures. "
+                     "A tracking error can coexist with useful progress. Verify grip and clearance before replanning.")
     if fresh_lift:
         notes.append("For the object with a measured independent lift, check the remaining delivery route "
                      "using the actual grip. At an opening, verify clearance for the object and holding hand. "
@@ -268,8 +278,9 @@ def prepare_decision_inputs(
     if not is_checkpoint and not has_custom and base_system == SYSTEM:
         notes = operating_notes(context, tuple(tools))
         if context.get("retry_plan"):
-            notes.append("This attempt restarted from reset. Apply retry_plan.next_attempt.plan, "
-                         "verify its proposed improvement with current observations, and remeasure old poses and IDs.")
+            notes.append("Treat retry_plan.next_attempt.plan as an unverified hypothesis. Compare previous "
+                         "measurements and rejection sites to the current scene. Test changed contacts with "
+                         "short probes, remeasure poses and never reuse previous candidate IDs.")
         if context.get("previous_attempt"):
             prev_hints = [
                 "Previous failed attempt trajectory and video metadata are provided in `previous_attempt`, "
@@ -281,9 +292,9 @@ def prepare_decision_inputs(
                 )
             if any(getattr(t, "name", None) == "replay_previous_steps" for t in tools):
                 prev_hints.append(
-                    "At native_tick == 0, you can call `replay_previous_steps(up_to_step=k)` to directly replay "
-                    "already-successful prefix steps 1..k from `previous_attempt.trajectory` instead of repeating them "
-                    "from scratch, then continue with your revised actions."
+                    "At native_tick == 0 you may replay a sampled boundary with replay_previous_steps(up_to_step=k). "
+                    "Choose from previous_attempt.replayable_steps if present. Check the video and measurements "
+                    "first. A completed command can still have an unintended effect. Replay consumes ticks."
                 )
             notes.append(" ".join(prev_hints))
         if notes:

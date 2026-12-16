@@ -19,6 +19,7 @@ from .contracts import (
 )
 from .runtime.action_receipt import RECEIPT_LIMIT, compact_action_receipt, resolved_pose_actions
 from .runtime.progress import PhysicalProgress
+from .runtime.experience import previous_record, stage_budget
 from .runtime.query_context import (
     CurrentTickQueries, PLANNING_TOOLS, READ_QUERY_RESULT, arguments_key,
     planning_evidence, visible_plans, visible_rows,
@@ -230,8 +231,12 @@ class Episode:
         self._prev_aligned_ticks = []
         self._prev_video_readers = {}
         self._prev_trajectory = []
+        self._branch_steps = {}
         self._prev_context = None
         self._resume_hooks = None
+        self.preview_validator = None
+        self.last_action_kind = None
+        self.timed_ticks = 0
 
     def _init_previous_attempt(self, attempt_agent):
         if not isinstance(attempt_agent, dict):
@@ -242,7 +247,16 @@ class Episode:
         raw_src = prev.get("source_dir")
         source_dir = Path(raw_src).expanduser().resolve() if isinstance(raw_src, str) and raw_src.strip() else None
         self._prev_source_dir = source_dir if (source_dir is not None and source_dir.is_dir()) else None
+        evidence = {}
+        if self._prev_source_dir is not None:
+            try:
+                evidence = previous_record(self._prev_source_dir)
+            except (OSError, ValueError, KeyError, TypeError):
+                # A malformed optional history must not prevent a fresh start.
+                evidence = {}
         raw_traj = prev.get("trajectory")
+        if not raw_traj:
+            raw_traj = evidence.get("trajectory")
         trajectory = []
         if isinstance(raw_traj, list):
             for item in raw_traj:
@@ -297,11 +311,33 @@ class Episode:
             and (self._prev_source_dir / "run.json").is_file()
             and (self._prev_source_dir / "recording" / "manifest.json").is_file()
         )
+        branch_status = {}
+        can_replay = can_replay and callable(DEFAULT_RESUME_HOOKS_FACTORY)
+        if can_replay:
+            self._resume_hooks = DEFAULT_RESUME_HOOKS_FACTORY()
+            can_replay = callable(self._resume_hooks.get("replay_prefix_live"))
+            index = self._resume_hooks.get("branch_points")
+            if can_replay and callable(index):
+                try:
+                    points = {(row["before_tick"], row["after_tick"]): row
+                              for row in index(self._prev_source_dir)
+                              if row["after_tick"] < self.job["max_ticks"]}
+                    self._branch_steps = {
+                        i: points[key] for i, action in enumerate(trajectory, 1)
+                        if (key := (action.get("before_tick"), action["after_tick"])) in points
+                    }
+                    branch_status["replayable_steps"] = list(self._branch_steps)
+                    if self._branch_steps:
+                        branch_status["robot_states_available"] = next(iter(self._branch_steps.values()))["robot_states_available"]
+                except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
+                    branch_status["unavailable"] = str(error)[:200]
+                can_replay = bool(self._branch_steps)
         if can_replay:
             extra_tools.append(
                 Tool(
                     "replay_previous_steps",
-                    "At native_tick == 0, deterministically replay already-successful prefix steps 1..up_to_step from the previous attempt's recorded trajectory.",
+                    "At tick 0, replay controls to a sampled boundary and check state agreement. "
+                    "This consumes native ticks. Inspect progress before continuing.",
                     {
                         "type": "object",
                         "additionalProperties": False,
@@ -311,16 +347,19 @@ class Episode:
                                 "type": "integer",
                                 "minimum": 1,
                                 "maximum": len(trajectory),
+                                **({"enum": list(self._branch_steps)} if self._branch_steps else {}),
                             }
                         },
                     },
                 )
             )
-        if trajectory or video_meta:
+        if trajectory or video_meta or evidence.get("measured") or evidence.get("rejections"):
             self._prev_context = {
                 "videos": video_meta,
                 "trajectory": trajectory,
-                "replayable_max_step": len(trajectory) if can_replay else 0,
+                **{key: evidence[key] for key in ("measured", "rejections") if evidence.get(key)},
+                "replayable_max_step": max(self._branch_steps, default=len(trajectory)) if can_replay else 0,
+                **branch_status,
             }
         return extra_tools
 
@@ -368,40 +407,51 @@ class Episode:
         if not callable(replay_fn):
             raise RejectedAction("replay_prefix_live_unavailable")
         stop_tick = int(self._prev_trajectory[up_to_step - 1]["after_tick"])
+        if self._branch_steps and up_to_step not in self._branch_steps:
+            raise RejectedAction("unverified_branch_point", up_to_step=up_to_step)
+        if stop_tick >= self.job["max_ticks"]:
+            raise RejectedAction("insufficient_prefix_budget", prefix_ticks=stop_tick)
         try:
             res = replay_fn(self.env, self._prev_source_dir, stop_tick, self.deadline, self.output)
         except Exception as error:
             raise RejectedAction("replay_previous_steps_failed", detail=str(error)[:400]) from error
         applied_ticks = int(res.get("applied_ticks") or 0)
         self.ticks = applied_ticks
-        self.actions += up_to_step
+        self.actions += sum(item["after_tick"] <= applied_ticks for item in self._prev_trajectory[:up_to_step])
         self.failed_moves.clear()
         self.reads_at_tick.clear()
         self.plan_results.clear()
         if self.query_cache is not None:
             self.query_cache.clear()
         self.placement_previews.clear()
-        try:
-            self.restore_progress(self._prev_source_dir, applied_ticks, resume_hooks=hooks)
-            sync_progress = getattr(self.env, "sync_physical_progress", None)
-            if callable(sync_progress):
-                sync_progress(self.progress.context())
-            if self.gripper_audit is not None:
-                self.gripper_audit.restore(self._prev_source_dir, applied_ticks)
-        except Exception:
-            pass
-        if res.get("task_success"):
+        verification = dict(res.get("prefix_verification") or {})
+        if verification.get("status") != "failed":
+            try:
+                self.restore_progress(self._prev_source_dir, applied_ticks, resume_hooks=hooks)
+                sync_progress = getattr(self.env, "sync_physical_progress", None)
+                if callable(sync_progress):
+                    sync_progress(self.progress.context())
+                if self.gripper_audit is not None:
+                    self.gripper_audit.restore(self._prev_source_dir, applied_ticks)
+            except Exception as error:
+                verification.update(status="failed", reason=f"restore_progress failed: {error}"[:240])
+        if verification.get("status") == "failed":
+            self.feedback = Feedback(terminated=True, success=False, reason="prefix_verification_failed",
+                                     details={"reason": verification.get("reason")})
+        elif res.get("task_success"):
             self.feedback = Feedback(terminated=True, success=True, reason="native_task_success")
         elif res.get("terminated"):
             self.feedback = Feedback(terminated=True, success=False, reason="native_terminated_during_replay")
         else:
             self.feedback = Feedback(details={"replayed_steps": up_to_step, "replayed_ticks": applied_ticks})
         return {
-            "replayed_steps": up_to_step,
+            "replayed_steps": self.actions,
+            "prefix_verification": verification,
             "applied_ticks": applied_ticks,
             "native_tick": self.ticks,
-            "task_success": bool(res.get("task_success")),
-            "note": "Replayed previous steps; re-inspect current observation before submitting new actions.",
+            "task_success": self.feedback.success is True,
+            "note": (verification.get("reason") if self.feedback.terminated else
+                     "Replay complete. Inspect the current observation before submitting new actions."),
         }
 
     def remember_joint_inventory(self, args, result, tick):
@@ -589,7 +639,11 @@ class Episode:
         elif entry["kind"] == "route" and self.recovery.route is not None:
             self.recovery.route["deferred"] = entry["comparison"].get("retry_after_state_change") is True
 
-    def restore_progress(self, source, end_tick, *, resume_hooks):
+    def restore_progress(self, source, end_tick, *, resume_hooks=None):
+        if resume_hooks is None and callable(DEFAULT_RESUME_HOOKS_FACTORY):
+            resume_hooks = DEFAULT_RESUME_HOOKS_FACTORY()
+        if not isinstance(resume_hooks, dict):
+            raise RuntimeError("restore_progress requires environment-supplied resume_hooks")
         recorded_policy_results = resume_hooks["recorded_policy_results"]
         recorded_placement_queries = resume_hooks["recorded_placement_queries"]
         previous = None
@@ -669,6 +723,8 @@ class Episode:
             return {**result.execution, "applied_ticks": 0}
         self.actions += 1
         self.ticks += result.ticks
+        self.timed_ticks += result.ticks
+        self.last_action_kind = actions[0].get("kind")
         self.failed_moves.clear()
         self.reads_at_tick.clear()
         self.plan_results.clear()
@@ -677,7 +733,32 @@ class Episode:
         self.placement_previews.clear()
         return result.execution
 
-    def review(self, groups, execution, submission):
+    def preflight(self, actions, submission):
+        """Use only the advertised read tool. The model still reviews feasible continuations."""
+        args = {"actions": actions}
+        if self.preview_validator is None or not self.preview_validator.is_valid(args):
+            return None
+        try:
+            preview = self.query("preview_motion", args)
+        except RejectedAction as error:
+            preview = {"feasible": False, "rejection": error.report()}
+        if isinstance(preview, ToolResult):
+            preview = preview.data
+        if not isinstance(preview, dict) or "feasible" not in preview:
+            return None
+        if preview.get("native_tick", self.ticks) != self.ticks:
+            preview = {"feasible": False, "rejection": {"rejected": "stale_motion_preview"}}
+        ticks = preview.get("motion_ticks")
+        if preview["feasible"] and type(ticks) is int and ticks > self.job["max_ticks"] - self.ticks:
+            preview = {"feasible": False, "motion_ticks": ticks,
+                       "rejection": {"rejected": "pending_motion_exceeds_remaining_ticks"}}
+        summary = {k: preview[k] for k in ("feasible", "motion_ticks", "rejection", "retained_for_same_tick_submission")
+                   if k in preview}
+        trace_event(self.trace, "pending_preflight", {"submission": submission, "tick": self.ticks,
+                                                       "result": summary})
+        return summary
+
+    def review(self, groups, execution, submission, preflight=None):
         observation = self.observe()
         context = {"mode": "checkpoint", "task": self.spec.instruction, "native_tick": self.ticks,
                    "remaining_ticks": self.job["max_ticks"] - self.ticks,
@@ -685,6 +766,8 @@ class Episode:
                    "finished_group": groups[0], "execution": compact_action_receipt(execution),
                    "pending_group": groups[1], "feedback": asdict(self.feedback),
                    "physical_progress": self.progress.context(), **self.refresh_recovery()}
+        if preflight is not None:
+            context["pending_preflight"] = preflight
         calls = []
         try:
             calls = self.request(context, observation.images, [CHECKPOINT])
@@ -724,8 +807,13 @@ class Episode:
                     and any("candidate_id" in action for action in groups[1]["actions"])):
                 report.update(pending_discarded=True, pending_discard_reason="candidate_expired_after_first_group")
                 break
+            preflight = self.preflight(groups[1]["actions"], submission)
+            if preflight is not None and preflight["feasible"] is not True:
+                report.update(pending_discarded=True, pending_discard_reason="pending_preflight_rejected",
+                              pending_preflight=preflight)
+                break
             try:
-                verdict = self.review(groups, execution, submission)
+                verdict = self.review(groups, execution, submission, preflight)
             except RolloutLimit as error:
                 trace_event(self.trace, "checkpoint_discarded", {"submission": submission, "tick": self.ticks,
                             "reason": str(error)})
@@ -789,6 +877,7 @@ class Episode:
 
     def run(self, interface, skills, outcome, trace):
         self.spec, tools, validators = interface
+        self.preview_validator = validators.get("preview_motion")
         tools = list(tools)
         validators = dict(validators)
         self.trace = trace
@@ -832,6 +921,9 @@ class Episode:
                        "remaining_api_calls": (self.job["max_api_calls"] - self.policy.usage["api_calls"]
                                                - self.prior_usage.get("api_calls", 0)),
                        "remaining_wall_seconds": max(0, int(self.deadline - time.monotonic()))}
+            if self.spec.observation.get("navigation") and self.timed_ticks:
+                context["stage_budget"] = stage_budget(context, self.timed_ticks, self.policy.usage["api_calls"],
+                                                       self.timing_seconds, self.last_action_kind)
             if skills:
                 context.update(skill_instructions=AGENT_INSTRUCTIONS, available_skills=skill_catalog(skills),
                                skill_failures=list(self.skill_failures.values())[-8:])
@@ -937,6 +1029,7 @@ class Episode:
 def _run_episode(environment, policy, job, output, deadline, *, resume=None, resume_hooks=None):
     episode = Episode(environment, policy, job, output, deadline)
     outcome = {"status": "running"}
+    stage = "configuration"
     bound = job.get("instruction") is None
     try:
         check_running(output, deadline)
@@ -946,11 +1039,13 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
         if configure_tools is not None:
             configure_tools([k for k, mode in modes.items() if mode])
         if resume is None:
+            stage = "scene_reset"
             reset_args = {"deadline": deadline}
             if accepts_instruction(environment):
                 reset_args["instruction"] = job.get("instruction")
             episode.feedback = environment.reset(job["seed"], **reset_args)
         else:
+            stage = "prefix_replay"
             if resume_hooks is None and callable(DEFAULT_RESUME_HOOKS_FACTORY):
                 resume_hooks = DEFAULT_RESUME_HOOKS_FACTORY()
             if not isinstance(resume_hooks, dict):
@@ -973,6 +1068,7 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
             episode.memory = prefix["memory"]
             episode.feedback = Feedback(details={"resumed_at_tick": tick,
                                                   "scope": "measured_replay_boundary_with_fresh_planning_state"})
+        stage = "interface"
         if not (episode.feedback.terminated or episode.feedback.truncated) or job.get("instruction") is not None:
             interface = prepare_interface(environment, job, output, modes, skills)
             create_audit = getattr(environment, "create_gripper_audit", None)
@@ -994,6 +1090,7 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
         if not bound:
             episode.feedback = replace(episode.feedback, success=None)
         if not (episode.feedback.terminated or episode.feedback.truncated):
+            stage = "policy_rollout"
             with (output / "decisions.jsonl").open("x", buffering=1) as trace:
                 physics_start = _physics_seconds(environment)
                 try:
@@ -1008,7 +1105,7 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
         outcome.update(status="stopped", reason=str(error))
         episode.feedback = Feedback(truncated=True, reason=str(error), details=episode.feedback.details)
     except Exception as error:
-        outcome.update(status="failed", reason=str(error), error_type=type(error).__name__)
+        outcome.update(status="failed", reason=str(error), error_type=type(error).__name__, failure_stage=stage)
     finally:
         try:
             recording = environment.finish()
@@ -1016,7 +1113,7 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
             recording = {"complete": False, "error": f"{type(error).__name__}: {error}"}
     if recording.get("complete") is not True and outcome["status"] == "finished":
         outcome["task_reason"] = outcome["reason"]
-        outcome.update(status="failed", reason="incomplete_recording")
+        outcome.update(status="failed", reason="incomplete_recording", failure_stage="recording")
     if episode.gripper_audit is not None:
         outcome["gripper_cycle_observations"] = episode.gripper_audit.report()
     feedback, ticks = episode.feedback, episode.ticks

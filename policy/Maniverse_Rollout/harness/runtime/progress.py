@@ -252,6 +252,8 @@ class PhysicalProgress:
                             "status": "unmeasured", "arms": {
                                 arm: {"measurement": "unknown"} for action in actions
                                 if (arm := _name(action.get("arm")))}}
+        if ticks and isinstance(report.get("effect"), dict):
+            self._last_group["effect"] = deepcopy(report["effect"])
         if rejected or interrupted:
             field = "rejected" if rejected else "interrupted"
             self._last_group.update(status=field, reason=rejected or interrupted)
