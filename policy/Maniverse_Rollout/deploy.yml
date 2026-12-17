@@ -21,6 +21,7 @@ agy_sandbox: true
 agy_effort: null
 agy_persistent: true
 agy_checkpoint_mode: inline
+agy_fast_sync: false
 prompt_caching: true
 memory: true
 mock_policy: false
