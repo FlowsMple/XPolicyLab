@@ -172,6 +172,7 @@ class Model(ModelTemplate):
             "agy_effort": cfg.get("agy_effort"),
             "agy_persistent": bool(cfg.get("agy_persistent", True)),
             "agy_checkpoint_mode": cfg.get("agy_checkpoint_mode", "inline"),
+            "agy_fast_sync": bool(cfg.get("agy_fast_sync", False)),
             "prompt_caching": cfg.get("prompt_caching", True),
             "memory": bool(cfg.get("memory", True)),
             "mock_policy": bool(cfg.get("mock_policy", False) or cfg.get("mock_qwen", False)),

@@ -76,6 +76,6 @@ When `XPolicyLab` is placed outside `wedojo/`, `adapt_xpolicylab.sh` writes `wed
 Extra `deploy.yml` keys controlling the harness policy server:
 - `provider`: `qwen` | `anthropic_compatible` | `antigravity_cli`
 - `model`, `base_url`, `api_key_env`, `prompt_caching`
-- `agy_bin`, `agy_sandbox`, `agy_effort`, `agy_persistent`, `agy_checkpoint_mode`
+- `agy_bin`, `agy_sandbox`, `agy_effort`, `agy_persistent`, `agy_checkpoint_mode`, `agy_fast_sync`
 - `memory`, `mock_policy`, `max_ticks`, `max_api_calls`, `wall_seconds`, `request_seconds`, `skills_directory`, `run_root`
 - `harness_mode`: `auto` (default: harness bridge in sim, passthrough in debug) | `passthrough`

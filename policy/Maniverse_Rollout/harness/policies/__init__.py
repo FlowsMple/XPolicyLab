@@ -140,6 +140,7 @@ def _build_antigravity_cli(job, output, key_file, system_prompt, output_tokens):
         effort=job.get("agy_effort"), system_prompt=system_prompt,
         persistent=job.get("agy_persistent", True),
         checkpoint_mode=job.get("agy_checkpoint_mode", "inline"),
+        fast_sync=job.get("agy_fast_sync", False),
     )
 
 

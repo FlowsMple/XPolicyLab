@@ -46,6 +46,7 @@ DEFAULTS = {
     "agy_effort": None,
     "agy_persistent": True,
     "agy_checkpoint_mode": "inline",
+    "agy_fast_sync": False,
     "seed": 42,
     "max_ticks": 8000,
     "max_api_calls": 96,
@@ -132,6 +133,8 @@ def validate(values):
         raise ValueError("agy_persistent must be boolean")
     if job["agy_checkpoint_mode"] not in AGY_CHECKPOINT_MODES:
         raise ValueError(f"agy_checkpoint_mode must be one of {list(AGY_CHECKPOINT_MODES)}")
+    if type(job["agy_fast_sync"]) is not bool:
+        raise ValueError("agy_fast_sync must be boolean")
     if type(job["mock_qwen"]) is not bool:
         raise ValueError("mock_qwen must be boolean")
     if type(job["mock_policy"]) is not bool:
@@ -201,7 +204,7 @@ def load_deployment(path, instruction):
         (
             "provider", "model", "base_url", "api_key_env",
             "agy_bin", "agy_sandbox", "agy_effort",
-            "agy_persistent", "agy_checkpoint_mode",
+            "agy_persistent", "agy_checkpoint_mode", "agy_fast_sync",
             "max_output_tokens", "request_seconds", "api_retries", "memory",
             "mock_qwen", "mock_policy", "prompt_caching",
         ),
