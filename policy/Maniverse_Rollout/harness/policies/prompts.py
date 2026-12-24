@@ -29,11 +29,15 @@ platform when arm reach alone cannot reach the target height or a bimanual co-li
 Batch independent read queries on one observation. One enabled memory update about observed facts may
 accompany them. Wait for results before dependent queries. Submit a motion, submit_trajectory, a skill
 revision or end_attempt alone. In a trajectory group use at most one command per arm and respect
-single-action restrictions. Use two groups only if both can be specified now. Give the first an observable
-expectation for the automatic review, or attach a fail-closed deterministic gate (for routine transitions
-such as pick -> place, gripper close -> peer release, or pose -> gripper) to continue without an extra
-checkpoint call when all checked measurements confirm. If a later action needs a new measurement or
-candidate ID, submit one group.
+single-action restrictions. Chain multiple groups (up to 8) when later actions can be specified now:
+for two groups give the first an observable expectation for the automatic review or attach a
+fail-closed deterministic gate; for three or more groups attach a deterministic gate on every
+non-final group (e.g. pick -> place, or approach -> grasp -> close -> lift -> transport -> place ->
+release -> retreat) to continue without an extra checkpoint call when all checked measurements confirm.
+When multiple candidate routes or grasps exist, pass ordered fallback plans via
+submit_trajectory(candidates=[...]) to screen dry-run and immediately execute the first feasible plan
+in the same turn instead of calling preview_motion and copy-pasting on a later turn. If a later action
+needs a new measurement or candidate ID, submit one group.
 
 A candidate_id is valid at its observation tick. After motion, refresh a particular grasp using its
 grasp_key when supported and use the new candidate_id. Reuse measurements on an unchanged tick.
@@ -173,6 +177,14 @@ def operating_notes(context, tools):
             "Print concise findings or assign a JSON-serializable `output`; failed calls raise ProgramToolError "
             "and remembered candidate_ids and cached measurements stay valid on the same tick."
         )
+    if "plan_pick_and_place" in by_name:
+        notes.append(
+            "For rigid pick-and-place, prefer plan_pick_and_place (batched in parallel for multiple objects "
+            "on the same tick, or inside execute_program when enabled) over manual multi-turn "
+            "propose_placement/propose_edge_grasp/assess_grasp/preview_motion guessing. Submit its returned "
+            "ready_submit_trajectory directly in one submit_trajectory call instead of splitting one rigid "
+            "pick-and-place across separate move turns."
+        )
     if "propose_support_motion" in by_name:
         notes.append("When a thin object lies flush or direct grasps are blocked, use propose_support_motion. "
                      "Check the predicted contact, exposed edge, wrist clearance and retreat before a short probe. "
@@ -207,20 +219,29 @@ def operating_notes(context, tools):
         notes.append("For a delivery with a constrained landing, screen the destination before choosing "
                      "a grip. Leave room for the holding hand at entry, release and withdrawal.")
     traj = by_name.get("submit_trajectory")
+    traj_props = traj.schema.get("properties", {}) if traj and isinstance(traj.schema, dict) else {}
     traj_group_props = (
-        traj.schema.get("properties", {})
+        traj_props
         .get("groups", {})
         .get("items", {})
         .get("properties", {})
-        if traj and isinstance(traj.schema, dict) else {}
     )
     if "gate" in traj_group_props and move and (kinds & {"pick", "place", "pose", "gripper", "disengage"}):
-        notes.append("For routine two-group transitions whose second group needs no fresh candidate_id "
+        cand_hint = (
+            " When choosing among 2–6 alternative routes or grasps, prefer submit_trajectory(candidates=[...]) "
+            "to screen dry-run and immediately execute the first feasible plan in one turn rather than calling "
+            "preview_motion and copy-pasting into submit_trajectory on the next turn."
+            if "candidates" in traj_props else ""
+        )
+        notes.append("For routine multi-group transitions whose later groups need no fresh candidate_id "
                      "(such as pick -> place with placement_id/object_pose, gripper close -> peer release, "
-                     "or pose -> gripper), attach a fail-closed gate on groups[0] (require_arrived, "
-                     "require_holding/require_holding_arm, require_two_jaw_contact, require_independent_lift, "
-                     "require_supported, max_position_error_m, max_orientation_error_deg) to skip the routine "
-                     "checkpoint call; set on_fail='checkpoint' only if visual review is needed when the gate fails.")
+                     "or full gated approach -> grasp -> close -> lift -> pre-place -> place -> release -> retreat), "
+                     "attach a fail-closed gate on groups[0] (and every non-final group for 3–8 groups: "
+                     "require_arrived, require_holding/require_holding_arm, require_two_jaw_contact, "
+                     "require_independent_lift, require_supported, max_position_error_m, max_orientation_error_deg) "
+                     "to skip routine checkpoint calls and avoid splitting a single rigid pick-and-place into "
+                     "separate move turns; set on_fail='checkpoint' only if visual review is needed when the gate fails."
+                     + cand_hint)
     move_props = move.schema.get("properties", {}) if move and isinstance(move.schema, dict) else {}
     shared_lift = (
         isinstance(context.get("observation_spec", {}).get("shared_motion_joints"), dict)

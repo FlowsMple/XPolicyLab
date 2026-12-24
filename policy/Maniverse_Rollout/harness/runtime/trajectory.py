@@ -19,9 +19,9 @@ CHECKPOINT = Tool("checkpoint_decision", "Review the intermediate observation an
 GATE_SCHEMA = {
     "type": "object",
     "description": (
-        "Optional fail-closed server-side deterministic gate on the first of two groups. "
+        "Optional fail-closed server-side deterministic gate on a non-final group. "
         "When all enabled predicates are confirmed by the execution receipt, physical_progress, "
-        "and live observation, the second group proceeds without an LLM checkpoint call."
+        "and live observation, the next group proceeds without an LLM checkpoint call."
     ),
     "properties": {
         "require_arrived": {
@@ -732,6 +732,10 @@ def action_group_schema(command, limit, solo_action_schemas):
     return group
 
 
+MAX_TRAJECTORY_GROUPS = 8
+MAX_TRAJECTORY_CANDIDATES = 6
+
+
 def trajectory_tool(spec, memory):
     solo = getattr(spec, "solo_action_schemas", ())
     commands = action_group_schema(spec.action.schema, 2 if spec.simultaneous_key else 1, solo)
@@ -745,25 +749,62 @@ def trajectory_tool(spec, memory):
              "expectation": {"type": "string", "maxLength": 500},
              "gate": GATE_SCHEMA}, "required": ["actions"],
              "additionalProperties": False}
-    fields = {"groups": {"type": "array", "items": group, "minItems": 1, "maxItems": 2}}
+    groups_schema = {"type": "array", "items": group, "minItems": 1, "maxItems": MAX_TRAJECTORY_GROUPS}
+    candidate_schema = {
+        "type": "object",
+        "properties": {
+            "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "Distinct candidate label, e.g. direct, high_clearance, or alt_grasp.",
+            },
+            "groups": groups_schema,
+        },
+        "required": ["id", "groups"],
+        "additionalProperties": False,
+    }
+    fields = {
+        "groups": groups_schema,
+        "candidates": {
+            "type": "array",
+            "items": candidate_schema,
+            "minItems": 1,
+            "maxItems": MAX_TRAJECTORY_CANDIDATES,
+            "description": (
+                "Ordered fallback trajectory candidates screened in order without advancing physics; "
+                "the first feasible candidate executes immediately in this same call. Mutually exclusive with groups."
+            ),
+        },
+    }
     if memory:
         fields["memory"] = {"type": "string", "maxLength": 4000,
                             "description": "Replace the episode note using the pre-action observation."}
-    return Tool("submit_trajectory", "Submit alone. Plan one or two groups from this observation. For two, "
-                "provide a visible expectation or a deterministic gate on the first group only. An automatic "
-                "review or fail-closed deterministic gate must approve the fixed second group. A single group "
-                "may include an expectation to review in the next observation. Use a single group when later "
-                "targets need new measurements.",
-                {"type": "object", "properties": fields, "required": ["groups"], "additionalProperties": False})
+    return Tool("submit_trajectory", "Submit alone. Plan one or more action groups via groups, or provide "
+                "ordered fallback plans via candidates (mutually exclusive with groups) so the server screens "
+                "candidates dry-run and immediately executes the first feasible plan in the same call. For two "
+                "groups, provide a visible expectation or a deterministic gate on the first group only. For "
+                "three to eight groups, attach a fail-closed deterministic gate on every non-final group. "
+                "A single group may include an expectation to review in the next observation. Use a single "
+                "group when later targets need new measurements or fresh candidate IDs.",
+                {"type": "object", "properties": fields,
+                 "oneOf": [{"required": ["groups"]}, {"required": ["candidates"]}],
+                 "additionalProperties": False})
 
 
 def validate_groups(groups, simultaneous_key, solo_action_schemas=()):
+    if not isinstance(groups, list) or not 1 <= len(groups) <= MAX_TRAJECTORY_GROUPS:
+        raise RejectedAction(f"Trajectory requires between 1 and {MAX_TRAJECTORY_GROUPS} groups.")
     solo = Draft202012Validator({"anyOf": list(solo_action_schemas)}) if solo_action_schemas else None
+    last_index = len(groups) - 1
     for index, group in enumerate(groups):
+        if not isinstance(group, dict) or not isinstance(group.get("actions"), list) or not group["actions"]:
+            raise RejectedAction("Each trajectory group requires a nonempty actions list.", group=index + 1)
+        is_last = index == last_index
         has_gate = "gate" in group
         if has_gate:
-            if len(groups) != 2 or index != 0:
-                raise RejectedAction("Provide gate on the first of two groups only.")
+            if len(groups) < 2 or is_last:
+                raise RejectedAction("Provide gate on a non-final group of a multi-group trajectory only.")
             gate = group["gate"]
             if not isinstance(gate, dict) or not _GATE_VALIDATOR.is_valid(gate):
                 raise RejectedAction("Invalid deterministic gate specification.")
@@ -781,9 +822,51 @@ def validate_groups(groups, simultaneous_key, solo_action_schemas=()):
                 raise RejectedAction("Provide a nonempty observable expectation on the first of two groups only.")
             if index == 1 and has_expectation:
                 raise RejectedAction("Provide a nonempty observable expectation on the first of two groups only.")
+        elif len(groups) >= 3:
+            if not is_last and not has_gate:
+                raise RejectedAction(
+                    "Trajectories with more than two groups require a deterministic gate on every non-final group.",
+                    group=index + 1,
+                )
+            if is_last and has_expectation:
+                raise RejectedAction("Provide expectation on non-final groups only.", group=index + 1)
         if len(group["actions"]) > 1:
             ids = [action.get(simultaneous_key) for action in group["actions"]]
             if None in ids or ids[0] == ids[1]:
                 raise RejectedAction(f"Simultaneous commands require distinct {simultaneous_key} values.")
             if solo and any(solo.is_valid(action) for action in group["actions"]):
                 raise RejectedAction("Single-action operation must occupy its own group.", group=index + 1)
+
+
+def validate_trajectory_plan(plan, simultaneous_key, solo_action_schemas=()):
+    """Validate either a direct ``groups`` trajectory or a ``candidates`` fallback list."""
+    if not isinstance(plan, dict):
+        raise RejectedAction("Trajectory submission must be an object.")
+    has_groups = "groups" in plan
+    has_candidates = "candidates" in plan
+    if has_groups == has_candidates:
+        raise RejectedAction("Specify either groups or candidates, not both.")
+    if has_groups:
+        validate_groups(plan["groups"], simultaneous_key, solo_action_schemas)
+        return
+    candidates = plan["candidates"]
+    if not isinstance(candidates, list) or not 1 <= len(candidates) <= MAX_TRAJECTORY_CANDIDATES:
+        raise RejectedAction(f"Trajectory candidates requires between 1 and {MAX_TRAJECTORY_CANDIDATES} entries.")
+    seen_ids = set()
+    for index, candidate in enumerate(candidates):
+        if not isinstance(candidate, dict):
+            raise RejectedAction("Each trajectory candidate must be an object.", candidate_index=index)
+        cid = _nonempty_str(candidate.get("id"))
+        if cid is None or len(candidate["id"]) > 64:
+            raise RejectedAction("Each trajectory candidate requires a nonempty id up to 64 characters.",
+                                 candidate_index=index)
+        if cid in seen_ids:
+            raise RejectedAction("Trajectory candidate ids must be distinct.", id=cid, candidate_index=index)
+        seen_ids.add(cid)
+        try:
+            validate_groups(candidate.get("groups"), simultaneous_key, solo_action_schemas)
+        except RejectedAction as error:
+            details = dict(error.details)
+            details.setdefault("candidate_id", cid)
+            details.setdefault("candidate_index", index)
+            raise RejectedAction(str(error), **details) from error

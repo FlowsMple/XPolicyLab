@@ -33,6 +33,7 @@ from .runtime.skills import AGENT_INSTRUCTIONS, load_skills, skill_catalog, skil
 from .runtime.skill_updates import apply_skill_update, failure_evidence, update_skill_tool
 from .runtime.trajectory import (
     CHECKPOINT, checkpoint_verdict, evaluate_deterministic_gate, trajectory_tool, validate_groups,
+    validate_trajectory_plan,
 )
 from .runtime.transfer_budget import environment_transfer_timing, observed_transfer_timing
 
@@ -222,6 +223,8 @@ class Episode:
         self.geometry_cache_hits = 0
         self.deterministic_checkpoints_passed = 0
         self.deterministic_checkpoints_failed = 0
+        self.trajectory_candidates_screened = 0
+        self.trajectory_candidate_fallbacks = 0
         self.program_executions = 0
         self.program_subcalls = 0
         self._active_validators = {}
@@ -569,7 +572,7 @@ class Episode:
         groups = [result]
         if isinstance(options, list):
             groups.extend(r for r in options if isinstance(r, dict))
-        rows = [(result, tool, args), (result.get("candidate"), tool, args)]
+        rows = [(result, tool, args), (result.get("candidate"), tool, args), (result.get("grasp_candidate"), tool, args)]
         for group in groups:
             source_tool, source_args = tool, args
             if (tool == "propose_functional_transfer" and isinstance(args, dict) and "label" in args
@@ -679,7 +682,7 @@ class Episode:
             if item["event"] == "group_result" or item.get("tool") == "move":
                 actions = item["actions"] if item["event"] == "group_result" else [item["input"]]
                 self.observe_execution(actions, item["result"], before, after)
-            elif item["tool"] in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover"):
+            elif item["tool"] in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover", "plan_pick_and_place"):
                 self.remember_candidates(item["result"], item["tool"], item["input"], before)
             elif item["tool"] == "inspect_geometry":
                 self.remember_joint_inventory(item["input"], item["result"], before)
@@ -753,7 +756,7 @@ class Episode:
         self.placement_previews.clear()
         return result.execution
 
-    def preflight(self, actions, submission):
+    def preflight(self, actions, submission, *, trace_name="pending_preflight"):
         """Use only the advertised read tool. The model still reviews feasible continuations."""
         args = {"actions": actions}
         if self.preview_validator is None or not self.preview_validator.is_valid(args):
@@ -774,9 +777,84 @@ class Episode:
                        "rejection": {"rejected": "pending_motion_exceeds_remaining_ticks"}}
         summary = {k: preview[k] for k in ("feasible", "motion_ticks", "rejection", "retained_for_same_tick_submission")
                    if k in preview}
-        trace_event(self.trace, "pending_preflight", {"submission": submission, "tick": self.ticks,
-                                                       "result": summary})
+        trace_event(self.trace, trace_name, {"submission": submission, "tick": self.ticks,
+                                             "result": summary})
         return summary
+
+    @staticmethod
+    def _condense_candidate_rejection(cid, screen):
+        rej = screen.get("rejection") if isinstance(screen.get("rejection"), dict) else {}
+        code = rej.get("rejected") or screen.get("rejected") or "candidate_preflight_rejected"
+        diag = {"id": cid, "feasible": False, "rejected": str(code)[:160]}
+        for field in ("stage", "arm", "link", "obstacle", "reason", "recovery"):
+            value = rej.get(field)
+            if value is not None:
+                diag[field] = value[:240] if isinstance(value, str) else value
+        if "motion_ticks" in screen and type(screen["motion_ticks"]) is int:
+            diag["motion_ticks"] = screen["motion_ticks"]
+        return diag
+
+    def _screen_trajectory_candidate(self, candidate, submission, *, pending=None):
+        check_running(self.output, self.deadline)
+        self.trajectory_candidates_screened += 1
+        groups = candidate["groups"]
+        first_actions = groups[0]["actions"]
+        remaining = self.job["max_ticks"] - self.ticks
+        env_screen = getattr(self.env, "preview_trajectory_candidate", None)
+        if callable(env_screen):
+            try:
+                with measure_seconds(self.query_seconds, "preview_motion"):
+                    try:
+                        preview = env_screen(groups, max_ticks=remaining, pending=pending)
+                    except TypeError:
+                        preview = env_screen(groups, max_ticks=remaining)
+            except RejectedAction as error:
+                preview = {"feasible": False, "rejection": error.report()}
+            if isinstance(preview, ToolResult):
+                preview = preview.data
+            if isinstance(preview, dict) and "feasible" in preview:
+                if preview.get("native_tick", self.ticks) != self.ticks:
+                    preview = {"feasible": False, "rejection": {"rejected": "stale_motion_preview"}}
+                ticks = preview.get("motion_ticks")
+                if preview["feasible"] and type(ticks) is int and ticks > remaining:
+                    preview = {"feasible": False, "motion_ticks": ticks,
+                               "rejection": {"rejected": "pending_motion_exceeds_remaining_ticks"}}
+                summary = {k: preview[k] for k in ("feasible", "motion_ticks", "rejection",
+                                                   "retained_for_same_tick_submission", "screened")
+                           if k in preview}
+                trace_event(self.trace, "candidate_preflight", {
+                    "submission": submission, "tick": self.ticks, "candidate_id": candidate["id"],
+                    "result": summary,
+                })
+                return summary
+        preflight = self.preflight(first_actions, submission, trace_name="candidate_preflight")
+        if preflight is not None:
+            return preflight
+        return {"feasible": True, "screened": False}
+
+    def _select_trajectory_candidate(self, plan, submission):
+        rejected_candidates = []
+        pending = {}
+        for index, candidate in enumerate(plan["candidates"]):
+            screen = self._screen_trajectory_candidate(candidate, submission, pending=pending)
+            if screen.get("feasible") is True:
+                if index > 0:
+                    self.trajectory_candidate_fallbacks += 1
+                return candidate, rejected_candidates, screen
+            rejected_candidates.append(self._condense_candidate_rejection(candidate["id"], screen))
+        if pending:
+            publish = getattr(self.env, "publish_pending_candidate_confirmations", None)
+            if callable(publish):
+                publish(self.ticks, pending)
+        return None, rejected_candidates, None
+
+    def _prepare_trajectory_submission(self, args, request):
+        self._validate_tool_args("submit_trajectory", args, self._active_validators)
+        validate_trajectory_plan(args, self.spec.simultaneous_key, getattr(self.spec, "solo_action_schemas", ()))
+        selected, rejected_candidates, screen = self._select_trajectory_candidate(args, request)
+        selection = {"selected": selected, "rejected_candidates": rejected_candidates, "screen": screen}
+        logged_input = {**args, "groups": selected["groups"]} if selected is not None else args
+        return logged_input, selection
 
     def review(self, groups, execution, submission, preflight=None, *, observation=None, gate_result=None):
         if observation is None:
@@ -808,13 +886,53 @@ class Episode:
         trace_event(self.trace, "checkpoint", trace_row)
         return verdict
 
-    def trajectory(self, plan, submission):
-        groups = plan["groups"]
-        validate_groups(groups, self.spec.simultaneous_key, getattr(self.spec, "solo_action_schemas", ()))
+    def trajectory(self, plan, submission, *, candidate_selection=None):
+        if candidate_selection is None and "candidates" in plan and "groups" not in plan:
+            validate_trajectory_plan(plan, self.spec.simultaneous_key, getattr(self.spec, "solo_action_schemas", ()))
+            selected, rejected_candidates, screen = self._select_trajectory_candidate(plan, submission)
+            candidate_selection = {"selected": selected, "rejected_candidates": rejected_candidates, "screen": screen}
+        if candidate_selection is not None:
+            selected = candidate_selection["selected"]
+            rejected_candidates = candidate_selection["rejected_candidates"]
+            screen = candidate_selection["screen"]
+            trace_event(self.trace, "candidate_selection", {
+                "request": submission,
+                "tick": self.ticks,
+                "selected_candidate_id": selected["id"] if selected is not None else None,
+                "candidates_checked": len(rejected_candidates) + (1 if selected is not None else 0),
+                "rejected_candidates": rejected_candidates,
+            })
+            if selected is None:
+                failure = {
+                    "rejected": "all_trajectory_candidates_rejected",
+                    "selected_candidate_id": None,
+                    "candidates_checked": len(plan["candidates"]),
+                    "rejected_candidates": rejected_candidates,
+                    "applied_ticks": 0,
+                    "recovery": "Review rejected_candidates diagnostics and adjust pose, arm, grasp, or waypoints.",
+                }
+                self.failed_moves.append({
+                    "input": {"candidates": [c["id"] for c in plan["candidates"]]},
+                    "rejected": "all_trajectory_candidates_rejected",
+                    "rejected_candidates": rejected_candidates,
+                })
+                return failure
+            groups = selected["groups"]
+        else:
+            validate_trajectory_plan(plan, self.spec.simultaneous_key, getattr(self.spec, "solo_action_schemas", ()))
+            groups = plan["groups"]
         if "memory" in plan:
             self.note(plan["memory"])
         results = []
+        checkpoints_log = []
         report = {"groups": results}
+        if candidate_selection is not None:
+            report["selected_candidate_id"] = candidate_selection["selected"]["id"]
+            if candidate_selection["rejected_candidates"]:
+                report["rejected_candidates"] = candidate_selection["rejected_candidates"]
+            screen = candidate_selection["screen"]
+            if isinstance(screen, dict) and type(screen.get("motion_ticks")) is int:
+                report["selected_candidate_preflight_ticks"] = screen["motion_ticks"]
         if len(groups) == 1 and groups[0].get("expectation"):
             report["expectation_for_next_observation"] = groups[0]["expectation"]
         for number, group in enumerate(groups, 1):
@@ -825,15 +943,16 @@ class Episode:
                                "after_tick": self.ticks, "actions": group["actions"], "result": execution})
             if number == len(groups):
                 break
+            next_group = groups[number]
             if ("rejected" in execution or execution.get("interrupted") or execution.get("arrived") is False
                     or self.feedback.terminated or self.feedback.truncated or self.ticks >= self.job["max_ticks"]):
                 report["pending_discarded"] = True
                 break
             if (self.spec.observation.get("candidate_id_scope") == "current_native_tick" and self.ticks > before
-                    and any("candidate_id" in action for action in groups[1]["actions"])):
+                    and any("candidate_id" in action for action in next_group["actions"])):
                 report.update(pending_discarded=True, pending_discard_reason="candidate_expired_after_first_group")
                 break
-            preflight = self.preflight(groups[1]["actions"], submission)
+            preflight = self.preflight(next_group["actions"], submission)
             if preflight is not None and preflight["feasible"] is not True:
                 report.update(pending_discarded=True, pending_discard_reason="pending_preflight_rejected",
                               pending_preflight=preflight)
@@ -851,19 +970,26 @@ class Episode:
                         "calls": [], **gate_verdict,
                     })
                     report["checkpoint"] = gate_verdict
+                    checkpoints_log.append(gate_verdict)
+                    if len(groups) > 2:
+                        report["checkpoints"] = checkpoints_log
                     continue
                 self.deterministic_checkpoints_failed += 1
                 if gate.get("on_fail", "replan") == "checkpoint":
                     try:
                         verdict = self.review(
-                            groups, execution, submission, preflight,
+                            [group, next_group], execution, submission, preflight,
                             observation=observation, gate_result=gate_verdict,
                         )
                     except RolloutLimit as error:
                         trace_event(self.trace, "checkpoint_discarded", {"submission": submission, "tick": self.ticks,
                                     "reason": str(error)})
                         raise
-                    report["checkpoint"] = {**verdict, "deterministic_gate": gate_verdict}
+                    combined = {**verdict, "deterministic_gate": gate_verdict}
+                    report["checkpoint"] = combined
+                    checkpoints_log.append(combined)
+                    if len(groups) > 2:
+                        report["checkpoints"] = checkpoints_log
                     if verdict["decision"] != "CONTINUE":
                         report["pending_discarded"] = True
                         break
@@ -873,16 +999,22 @@ class Episode:
                     "calls": [], **gate_verdict,
                 })
                 report["checkpoint"] = gate_verdict
+                checkpoints_log.append(gate_verdict)
+                if len(groups) > 2:
+                    report["checkpoints"] = checkpoints_log
                 report["pending_discarded"] = True
                 report["pending_discard_reason"] = "deterministic_gate_failed"
                 break
             try:
-                verdict = self.review(groups, execution, submission, preflight)
+                verdict = self.review([group, next_group], execution, submission, preflight)
             except RolloutLimit as error:
                 trace_event(self.trace, "checkpoint_discarded", {"submission": submission, "tick": self.ticks,
                             "reason": str(error)})
                 raise
             report["checkpoint"] = verdict
+            checkpoints_log.append(verdict)
+            if len(groups) > 2:
+                report["checkpoints"] = checkpoints_log
             if verdict["decision"] != "CONTINUE":
                 report["pending_discarded"] = True
                 break
@@ -910,7 +1042,7 @@ class Episode:
         if name in self._active_read_names and isinstance(result, dict) and name != READ_QUERY_RESULT.name:
             if name == "inspect_geometry":
                 self.remember_joint_inventory(args, result, self.ticks)
-            if name in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover"):
+            if name in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover", "plan_pick_and_place"):
                 self.remember_candidates(result, name, args)
             timing = environment_transfer_timing(self.env) if name in (
                 "propose_grasp", "propose_edge_grasp", "propose_functional_transfer") else None
@@ -957,22 +1089,37 @@ class Episode:
                 "program_call_index": idx,
                 "origin": "program",
             }
-            trace_event(self.trace, "decision", row)
             rejected_exc = None
-            try:
-                self._validate_tool_args(sub_name, sub_args, self._active_validators)
-                first_image = len(self.attachments)
-                result = self.dispatch(sub_name, sub_args, request, skills, outcome)
-                if len(self.attachments) > first_image:
-                    pictures = [
-                        replace(image, name=f"Program {idx + 1} ({sub_name}): {image.name}")
-                        for image in self.attachments[first_image:]
-                    ]
-                    self.attachments[first_image:] = pictures
-                    row["images"] = [image.name for image in pictures]
-            except RejectedAction as error:
-                rejected_exc = error
-                result = error.report()
+            candidate_selection = None
+            if sub_name == "submit_trajectory" and isinstance(sub_args, dict) and "candidates" in sub_args:
+                try:
+                    logged_input, candidate_selection = self._prepare_trajectory_submission(sub_args, request)
+                    row["input"] = logged_input
+                except RejectedAction as error:
+                    rejected_exc = error
+            trace_event(self.trace, "decision", row)
+            if rejected_exc is not None:
+                result = rejected_exc.report()
+            else:
+                try:
+                    if candidate_selection is None:
+                        self._validate_tool_args(sub_name, sub_args, self._active_validators)
+                    first_image = len(self.attachments)
+                    result = (
+                        self.trajectory(row["input"], request, candidate_selection=candidate_selection)
+                        if candidate_selection is not None
+                        else self.dispatch(sub_name, sub_args, request, skills, outcome)
+                    )
+                    if len(self.attachments) > first_image:
+                        pictures = [
+                            replace(image, name=f"Program {idx + 1} ({sub_name}): {image.name}")
+                            for image in self.attachments[first_image:]
+                        ]
+                        self.attachments[first_image:] = pictures
+                        row["images"] = [image.name for image in pictures]
+                except RejectedAction as error:
+                    rejected_exc = error
+                    result = error.report()
             serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
             if rejected_exc is None:
                 self._record_read_side_effects(
@@ -1144,14 +1291,29 @@ class Episode:
                 row = {"request": request, "tool": name, "input": args, "before_tick": self.ticks}
                 if batch:
                     row["call_index"] = index
+                candidate_selection = None
+                pre_error = None
+                if not mixed and name == "submit_trajectory" and isinstance(args, dict) and "candidates" in args:
+                    try:
+                        logged_input, candidate_selection = self._prepare_trajectory_submission(args, request)
+                        row["input"] = logged_input
+                    except RejectedAction as error:
+                        pre_error = error
                 trace_event(trace, "decision", row)
                 try:
                     if mixed:
                         raise RejectedAction("Independent registered reads may share one observation and one "
                                              "memory note. Submit actions, skill updates or termination alone.")
-                    self._validate_tool_args(name, args, validators)
+                    if pre_error is not None:
+                        raise pre_error
+                    if candidate_selection is None:
+                        self._validate_tool_args(name, args, validators)
                     first_image = len(self.attachments)
-                    result = self.dispatch(name, args, request, skills, outcome)
+                    result = (
+                        self.trajectory(row["input"], request, candidate_selection=candidate_selection)
+                        if candidate_selection is not None
+                        else self.dispatch(name, args, request, skills, outcome)
+                    )
                     if batch and len(self.attachments) > first_image:
                         pictures = [replace(image, name=f"Query {index + 1} ({name}): {image.name}")
                                     for image in self.attachments[first_image:]]
@@ -1286,6 +1448,9 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
             "deterministic_checkpoints_failed": episode.deterministic_checkpoints_failed,
             "program_executions": episode.program_executions,
             "program_subcalls": episode.program_subcalls,
+            **({"trajectory_candidates_screened": episode.trajectory_candidates_screened,
+                "trajectory_candidate_fallbacks": episode.trajectory_candidate_fallbacks}
+               if episode.trajectory_candidates_screened else {}),
         },
         candidate_success=(outcome["status"] == "finished" and feedback.success is True
                            and ticks > 0 and recording.get("complete") is True),

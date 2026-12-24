@@ -34,6 +34,7 @@ NATIVE = "src.Maniverse_Rollout.adapters.robodojo:RoboDojo"
 ANNOTATION = "src.Maniverse_Rollout.adapters.grasp_annotation:GraspAnnotation"
 PROVIDERS = ("qwen", "anthropic_compatible", "antigravity_cli", "openai_responses_ws")
 AGY_CHECKPOINT_MODES = ("inline", "isolated")
+AGY_IMAGE_MODES = ("changed", "smart", "head_only", "none")
 REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 PROGRAM_TOOL_DEFAULTS = {
     "enabled": False,
@@ -55,6 +56,9 @@ DEFAULTS = {
     "agy_effort": None,
     "agy_persistent": True,
     "agy_checkpoint_mode": "inline",
+    "agy_image_mode": "smart",
+    "agy_max_session_tokens": 200_000,
+    "agy_adaptive_effort": False,
     "multi_turn": False,
     "keep_image_turns": 2,
     "max_history_turns": 12,
@@ -151,6 +155,12 @@ def validate(values):
         raise ValueError("agy_persistent must be boolean")
     if job["agy_checkpoint_mode"] not in AGY_CHECKPOINT_MODES:
         raise ValueError(f"agy_checkpoint_mode must be one of {list(AGY_CHECKPOINT_MODES)}")
+    if job["agy_image_mode"] not in AGY_IMAGE_MODES:
+        raise ValueError(f"agy_image_mode must be one of {list(AGY_IMAGE_MODES)}")
+    if type(job["agy_max_session_tokens"]) is not int or job["agy_max_session_tokens"] < 0:
+        raise ValueError("agy_max_session_tokens must be a nonnegative integer")
+    if type(job["agy_adaptive_effort"]) is not bool:
+        raise ValueError("agy_adaptive_effort must be boolean")
     if type(job["multi_turn"]) is not bool:
         raise ValueError("multi_turn must be boolean")
     if job["reasoning_effort"] is not None and (
@@ -255,6 +265,7 @@ def load_deployment(path, instruction):
             "provider", "model", "base_url", "api_key_env",
             "agy_bin", "agy_sandbox", "agy_effort",
             "agy_persistent", "agy_checkpoint_mode",
+            "agy_image_mode", "agy_max_session_tokens", "agy_adaptive_effort",
             "multi_turn", "keep_image_turns", "max_history_turns", "reasoning_effort",
             "program_tool",
             "max_output_tokens", "request_seconds", "api_retries", "memory",
