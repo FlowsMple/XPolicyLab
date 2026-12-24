@@ -149,6 +149,11 @@ def proposal_notes(name, result, tools, kinds):
         if result.get("feasible") is True and result.get("ready_submit_trajectory"):
             yield "Submit ready_submit_trajectory directly to submit_trajectory at this native tick."
         elif result.get("feasible") is False:
+            p_rej = result.get("place_rejections")
+            if isinstance(p_rej, dict) and any("complete_support_collision_geometry_unavailable" in str(k) for k in p_rej):
+                yield ("plan_pick_and_place cannot screen full support geometry on this container/articulated support. "
+                       "Use explicit goal_object_pose via propose_placement or direct pick + place/pose actions "
+                       "instead of repeating plan_pick_and_place on the same support.")
             g_rej = result.get("grasp_rejections")
             pregrasp_no_ik = isinstance(g_rej, dict) and any(
                 isinstance(v, dict) and any("pregrasp/no_ik_solution" in str(k) for k in v)
@@ -257,6 +262,11 @@ def operating_notes(context, tools):
                      "separate move turns; set on_fail='checkpoint' only if visual review is needed when the gate fails."
                      + cand_hint)
     move_props = move.schema.get("properties", {}) if move and isinstance(move.schema, dict) else {}
+    if "gripper" in kinds and "contact_label" in move_props and "hand" not in kinds:
+        notes.append(
+            "When closing a parallel-jaw gripper directly onto an aligned rigid target (kind=gripper, opening<1), "
+            "pass contact_label=<target> so expected finger-target contact is measured instead of rejected as a sweep collision."
+        )
     shared_lift = (
         isinstance(context.get("observation_spec", {}).get("shared_motion_joints"), dict)
         or "lift_position_m" in move_props
@@ -287,6 +297,18 @@ def operating_notes(context, tools):
         notes.append("Recheck the affected object's support and finger loads. If the wrist lifted alone, "
                      "open the empty hand where clear and change the contact region or approach. If the "
                      "object is still partly loaded, stabilize it before opening. Verify the next test lift.")
+    if "articulate" in kinds and last_group.get("reason") in ("no_ik_solution", "partial_arc_limit", "pinch_preview_boundary_reached"):
+        notes.append(
+            "When articulate stops mid-arc at a kinematic or workspace limit before the target joint angle, "
+            "keep the link supported or re-grip from a closer/higher contact point (or assist with the other arm) "
+            "rather than releasing under gravity, then continue the remaining arc."
+        )
+    if "hand" in kinds and last_group.get("reason") == "arrival_mismatch":
+        notes.append(
+            "If a dexterous approach stopped within a few millimeters due to compliant settling, check hand_state "
+            "and active_contacts_summary: if fingers already straddle or contact the target, close with "
+            "kind=hand(contact_label=...) or articulate directly instead of restarting pick from scratch."
+        )
     rejected = [last_group.get("reason")]
     for result in [*rejected_moves, *(result for _, result in receipts)]:
         rejected.append(result.get("rejected"))

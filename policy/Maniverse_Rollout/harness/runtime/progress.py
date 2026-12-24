@@ -230,6 +230,7 @@ class PhysicalProgress:
         self._objects = {}
         self._failures = deque(maxlen=12)
         self._stalls = {}
+        self._action_seq = 0
         self._grasp_sites = {}
         self._failed_grasps = {}
         self._last_group = None
@@ -477,6 +478,8 @@ class PhysicalProgress:
 
     def _observe_stall(self, actions, report, primary, reason, ticks, tick):
         """Track consecutive non-progressing failures by general (kind, arm, label, joint) pattern."""
+        if ticks or report.get("detached") is True:
+            self._action_seq += 1
         if reason == _PASSIVE_SLIP:
             return
         if not reason:
@@ -494,9 +497,12 @@ class PhysicalProgress:
                         for k in [k for k in self._stalls if k[0] == "hand" and k[1] == arm]:
                             self._stalls.pop(k, None)
                     elif kind == "disengage" and report.get("detached") is True:
-                        for k in [k for k in self._stalls if k[1] == arm and k[2] == label and k[0] in ("disengage", "articulate")]:
+                        for k in [k for k in self._stalls if k[1] == arm]:
                             self._stalls.pop(k, None)
-                    elif kind in ("pose", "home", "pick", "touch", "place") and ticks:
+                    elif kind in ("pick", "place", "articulate", "touch", "home") and ticks:
+                        for k in [k for k in self._stalls if k[1] == arm]:
+                            self._stalls.pop(k, None)
+                    elif kind == "pose" and ticks:
                         for k in [k for k in self._stalls if k[1] == arm and k[0] in ("hand", "disengage")]:
                             self._stalls.pop(k, None)
             return
@@ -523,6 +529,7 @@ class PhysicalProgress:
             "last_reason": code,
             "last_native_tick": tick,
             "last_applied_ticks": ticks,
+            "last_action_seq": self._action_seq,
         }
         if label:
             entry["label"] = label
@@ -627,7 +634,9 @@ class PhysicalProgress:
         for row in sorted(self._stalls.values(), key=lambda r: (r["last_native_tick"], r["attempts"]), reverse=True):
             if row["attempts"] < 2:
                 continue
-            item = dict(row)
+            if self._action_seq - row.get("last_action_seq", self._action_seq) > 2:
+                continue
+            item = {k: v for k, v in row.items() if k != "last_action_seq"}
             if row["kind"] == "articulate":
                 item["recovery"] = (
                     "Repeated articulate stall on this joint. Compare last_position against declared joint limits; "

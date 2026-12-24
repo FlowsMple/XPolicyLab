@@ -200,12 +200,38 @@ class TestStallDetectionGatesAndPlanPnpReceipts(unittest.TestCase):
         prog.observe([{"kind": "pose", "arm": "left_arm", "pose": [0.1, 0.2, 0.3, 1, 0, 0, 0]}], {"arrived": True}, ticks=10, native_tick=130)
         self.assertNotIn("action_stalls", prog.context())
 
-        # plan_pick_and_place proposal_notes
+        # Stale stall expires after switching strategy cleanly (e.g. pick stalled -> articulate succeeds on same arm)
+        pick_cmd = [{"kind": "pick", "arm": "left_arm", "candidate_id": "c_tmp"}]
+        prog.observe(pick_cmd, {"interrupted": "arrival_mismatch", "label": "box", "failed_stage": "approach"}, ticks=20, native_tick=150)
+        prog.observe(pick_cmd, {"interrupted": "arrival_mismatch", "label": "box", "failed_stage": "approach"}, ticks=20, native_tick=170)
+        self.assertEqual(len(prog.context().get("action_stalls", [])), 1)
+        prog.observe(
+            [{"kind": "articulate", "arm": "left_arm", "label": "box", "joint": "hinge_a", "joint_target": 1.5}],
+            {"joint": "hinge_a", "initial": 0.0, "position": 1.48, "target": 1.5, "arrived": True},
+            ticks=30,
+            native_tick=200,
+        )
+        self.assertNotIn("action_stalls", prog.context())
+
+        # Parallel-jaw gripper contact_label note, partial articulation IK note, and dexterous settling note
+        jaw_move = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "gripper"]}, "contact_label": {"type": "string"}}})
+        jaw_notes = "\n".join(operating_notes({}, [jaw_move]))
+        self.assertIn("contact_label=<target>", jaw_notes)
+
+        dex_move = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["hand", "articulate", "disengage"]}}})
+        arc_notes = "\n".join(operating_notes({"physical_progress": {"last_group": {"reason": "no_ik_solution"}}}, [dex_move]))
+        self.assertIn("stops mid-arc", arc_notes)
+        settle_notes = "\n".join(operating_notes({"physical_progress": {"last_group": {"reason": "arrival_mismatch"}}}, [dex_move]))
+        self.assertIn("compliant settling", settle_notes)
+
+        # plan_pick_and_place proposal_notes (pregrasp IK + container support geometry unavailable)
         pnp_fail = list(proposal_notes("plan_pick_and_place", {
             "feasible": False, "time_budget_exhausted": True,
             "grasp_rejections": {"left_arm": {"pregrasp/no_ik_solution": 12}},
+            "place_rejections": {"complete_support_collision_geometry_unavailable": 1},
         }, {}, set()))
         self.assertTrue(any("pregrasp IK" in n for n in pnp_fail))
+        self.assertTrue(any("container/articulated support" in n for n in pnp_fail))
 
     def test_deterministic_gate_handles_hand_touch_and_disengage_fail_closed(self):
         from Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate

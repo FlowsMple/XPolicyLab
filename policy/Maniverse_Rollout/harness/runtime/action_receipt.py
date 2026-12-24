@@ -11,6 +11,7 @@ _FIRST = (
     "contact_confirmed", "independent_lift_confirmed", "joint", "target", "position", "initial",
     "at_joint_limit", "joint_lower", "joint_upper", "measured_increment", "commanded_delta",
     "opposite_direction_detected", "contact_lost_during_arc", "reached_joint_limit",
+    "partial_arc_limit", "settled_early", "contact_settled",
     "arm", "label", "applied_ticks",
     "relative_pose", "relative_poses", "joint_replan", "frame", "measured_translation_m", "measured_rotation_vector_rad",
     "measured_tool_pose", "measured_opening", "measured_release_opening", "object_lift_m",
