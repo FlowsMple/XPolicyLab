@@ -221,6 +221,7 @@ class Episode:
         self.read_calls = 0
         self.repeated_read_calls = 0
         self.geometry_cache_hits = 0
+        self.planning_cache_hits = 0
         self.deterministic_checkpoints_passed = 0
         self.deterministic_checkpoints_failed = 0
         self.trajectory_candidates_screened = 0
@@ -682,7 +683,7 @@ class Episode:
             if item["event"] == "group_result" or item.get("tool") == "move":
                 actions = item["actions"] if item["event"] == "group_result" else [item["input"]]
                 self.observe_execution(actions, item["result"], before, after)
-            elif item["tool"] in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover", "plan_pick_and_place"):
+            elif item["tool"] in ("propose_grasp", "propose_edge_grasp", "propose_hand_grasp", "compute_grasp", "compute_hand_grasp", "propose_functional_transfer", "propose_handover", "plan_pick_and_place"):
                 self.remember_candidates(item["result"], item["tool"], item["input"], before)
             elif item["tool"] == "inspect_geometry":
                 self.remember_joint_inventory(item["input"], item["result"], before)
@@ -698,8 +699,13 @@ class Episode:
         with measure_seconds(self.timing_seconds, phase):
             return decide(self.policy, context, images, tools, self.job, self.output, self.deadline, self.prior_usage)
 
-    def observe(self):
+    def observe(self, *, include_images: bool = True):
         with measure_seconds(self.timing_seconds, "observation"):
+            if not include_images:
+                try:
+                    return self.env.observe(include_images=False)
+                except TypeError:
+                    pass
             return self.env.observe()
 
     def query(self, name, args):
@@ -959,7 +965,7 @@ class Episode:
                 break
             gate = group.get("gate")
             if gate is not None:
-                observation = self.observe()
+                observation = self.observe(include_images=False)
                 gate_verdict = evaluate_deterministic_gate(
                     gate, execution, self.progress.context(), observation.state,
                 )
@@ -976,6 +982,8 @@ class Episode:
                     continue
                 self.deterministic_checkpoints_failed += 1
                 if gate.get("on_fail", "replan") == "checkpoint":
+                    if not observation.images:
+                        observation = self.observe(include_images=True)
                     try:
                         verdict = self.review(
                             [group, next_group], execution, submission, preflight,
@@ -1042,7 +1050,7 @@ class Episode:
         if name in self._active_read_names and isinstance(result, dict) and name != READ_QUERY_RESULT.name:
             if name == "inspect_geometry":
                 self.remember_joint_inventory(args, result, self.ticks)
-            if name in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover", "plan_pick_and_place"):
+            if name in ("propose_grasp", "propose_edge_grasp", "propose_hand_grasp", "compute_grasp", "compute_hand_grasp", "propose_functional_transfer", "propose_handover", "plan_pick_and_place"):
                 self.remember_candidates(result, name, args)
             timing = environment_transfer_timing(self.env) if name in (
                 "propose_grasp", "propose_edge_grasp", "propose_functional_transfer") else None
@@ -1192,12 +1200,17 @@ class Episode:
         self.reads_at_tick.add(read_key)
         cache = self.query_cache
         reply = cache.measurement_result(name, args, key) if cache is not None else None
-        if reply is None:
-            reply = self.query(name, args)
-            if cache is not None:
-                cache.remember_measurement(name, args, key, reply)
-        else:
+        if reply is not None:
             self.geometry_cache_hits += 1
+        else:
+            reply = cache.planning_result(name, key) if cache is not None else None
+            if reply is not None:
+                self.planning_cache_hits += 1
+            else:
+                reply = self.query(name, args)
+                if cache is not None:
+                    cache.remember_measurement(name, args, key, reply)
+                    cache.remember_planning(name, key, reply)
         if isinstance(reply, ToolResult):
             self.attachments.extend(reply.images)
             return reply.data
@@ -1234,6 +1247,15 @@ class Episode:
             read_names.add("inspect_failed_video")
         self._active_validators = validators
         self._active_read_names = read_names
+        warm_up = getattr(self.policy, "warm_up", None)
+        if callable(warm_up) and not (self.feedback.terminated or self.feedback.truncated):
+            try:
+                try:
+                    warm_up(tools, has_skills=bool(skills))
+                except TypeError:
+                    warm_up(tools)
+            except Exception:
+                pass
         while not (self.feedback.terminated or self.feedback.truncated):
             check_running(self.output, self.deadline)
             if self.ticks >= self.job["max_ticks"]:
@@ -1443,6 +1465,7 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
             "environment_read_calls": episode.read_calls,
             "repeated_environment_reads_at_same_tick": episode.repeated_read_calls,
             "geometry_cache_hits": episode.geometry_cache_hits,
+            **({"planning_cache_hits": episode.planning_cache_hits} if episode.planning_cache_hits else {}),
             "policy_calls_per_executed_group": policy.usage["api_calls"] / episode.actions if episode.actions else None,
             "deterministic_checkpoints_passed": episode.deterministic_checkpoints_passed,
             "deterministic_checkpoints_failed": episode.deterministic_checkpoints_failed,

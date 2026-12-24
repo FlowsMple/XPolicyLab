@@ -212,4 +212,9 @@ def build_policy(
     factory = POLICY_PROVIDERS.get(provider)
     if factory is None:
         raise ValueError(f"unsupported policy provider: {provider!r}")
-    return factory(job, output, key_file, system_prompt, output_tokens)
+    policy = factory(job, output, key_file, system_prompt, output_tokens)
+    if system_prompt is None and job.get("flash_plan") is not None:
+        from .flash_replay import FlashReplayPolicy
+
+        return FlashReplayPolicy(job["flash_plan"], policy, output=output)
+    return policy

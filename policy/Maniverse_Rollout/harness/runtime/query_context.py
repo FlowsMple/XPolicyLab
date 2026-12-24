@@ -1,5 +1,6 @@
 """Current-tick RoboDojo measurements and model-facing planning receipts."""
 from collections import OrderedDict
+from copy import deepcopy
 import json
 
 from ..contracts import RejectedAction, Tool, ToolResult
@@ -8,8 +9,15 @@ from .transfer_budget import compare_transfer_budget
 
 
 PLANNING_TOOLS = {
-    "propose_grasp", "propose_edge_grasp", "propose_placement", "propose_functional_transfer",
-    "propose_handover", "compute_grasp", "assess_grasp", "preview_motion", "object_move_target", "propose_support_motion",
+    "propose_grasp", "propose_edge_grasp", "propose_hand_grasp", "compute_hand_grasp",
+    "plan_pick_and_place", "propose_placement", "propose_functional_transfer",
+    "propose_handover", "compute_grasp", "assess_grasp", "preview_motion",
+    "object_move_target", "propose_support_motion",
+}
+_CACHEABLE_PLANNING_TOOLS = {
+    "propose_grasp", "propose_edge_grasp", "propose_hand_grasp", "compute_hand_grasp",
+    "plan_pick_and_place", "propose_placement", "propose_functional_transfer",
+    "compute_grasp", "assess_grasp", "preview_motion", "object_move_target",
 }
 READ_QUERY_RESULT = Tool("read_query_result", "Read the complete original planning result for a result_id "
                          "shown at the current native tick. This does not rerun the planner.", {
@@ -34,11 +42,26 @@ class CurrentTickQueries:
         self.geometry = {}
         self.features = OrderedDict()
         self.full_results = {}
+        self.planning_cache = {}
 
     def clear(self):
         self.geometry.clear()
         self.features.clear()
         self.full_results.clear()
+        self.planning_cache.clear()
+
+    def planning_result(self, name, key):
+        if name not in _CACHEABLE_PLANNING_TOOLS:
+            return None
+        cached = self.planning_cache.get((name, key))
+        return deepcopy(cached) if cached is not None else None
+
+    def remember_planning(self, name, key, result):
+        if name not in _CACHEABLE_PLANNING_TOOLS or not isinstance(result, dict):
+            return
+        if "rejected" in result or "error" in result:
+            return
+        self.planning_cache[(name, key)] = deepcopy(result)
 
     def measurement_result(self, name, args, key):
         if name == "fit_functional_feature":
@@ -113,14 +136,17 @@ class CurrentTickQueries:
         for key, value in result.items():
             if (key.endswith(("_scope", "_rejections", "_offset", "_query", "_action"))
                     or key in ("accepted", "reason", "rejected", "rejection", "scope", "next", "grasp_method",
-                               "entry_tool_pose", "tool_pose", "arm", "label", "point_env_m", "support_normal_env")):
+                               "entry_tool_pose", "tool_pose", "arm", "label", "point_env_m", "support_normal_env",
+                               "strategy", "preshape", "feasible", "rejected_summary", "screened_count",
+                               "object_dims_m", "object_center_env_m", "grasp", "placement", "pick_action", "place_action")):
                 summary[key] = value
         fields = ("candidate_id", "grasp_key", "placement_id", "id", "input_index", "feasible", "actions",
-                  "motion_ticks", "arm", "label", "holding_arm", "annotation_index", "flipped",
-                  "contact_mode", "joint", "joint_target", "width_mm", "rejected", "rejection",
-                  "pickup_closure_rejection", "previous_failure", "prior_failed_grasp_comparison",
-                  "scope", "contact_prediction_scope", "predicted_contact_bodies", "previewed_joint_position",
-                  "insertion_status", "entry_starts_outside_sampled_slot", "object_pose", "approach_offset_m",
+                  "motion_ticks", "estimated_motion_ticks", "arm", "label", "holding_arm", "annotation_index", "flipped",
+                  "contact_mode", "strategy", "preshape", "delivery_feasible", "joint", "joint_target", "width_mm",
+                  "rejected", "rejection", "pickup_closure_rejection", "previous_failure",
+                  "prior_failed_grasp_comparison", "scope", "contact_prediction_scope",
+                  "predicted_contact_bodies", "previewed_joint_position", "insertion_status",
+                  "entry_starts_outside_sampled_slot", "object_pose", "approach_offset_m",
                   "terminal_hand_clearance")
         if "preview_motion_input" in result and "geometry" in result:
             summary.update({k: result[k] for k in ("geometry", "friction", "support_label", "opening",

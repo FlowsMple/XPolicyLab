@@ -5,7 +5,7 @@ description: 抓取、搬运或交接时，用动作前后的观测判断夹持�
 
 # 确认抓取与交接
 
-选择两侧夹指都能接触到的部位。考虑下一步操作需要露出哪一端，以及手腕、载荷与周围物体是否有通行空间。若另一只手正在承托物体，先维持承托。
+选择两侧夹指都能接触到的部位。若当前机器人为多指灵巧手（`observation` 包含 `hand_geometry`），先阅读 `dexterous-hand-manipulation` 技能，使用 `propose_hand_grasp` / `compute_hand_grasp` 与 `move(kind="pick")` 或 `move(kind="hand", preshape=..., contact_label=...)` 完成柔顺逐指闭合，并以对向指组载荷（`is_grasp_contact=true`、无其他承重接触）及试提位移作为夹持确认依据。考虑下一步操作需要露出哪一端，以及手腕、载荷与周围物体是否有通行空间。若另一只手正在承托物体，先维持承托。
 
 两个抓姿都能到达时，可比较 `gravity_moment.source.contact_line_nm`。它估计重力使物体绕两处接触点连线转动的力矩。夹指名义轴与实际接触连线可以有夹角，即使 `jaw_axis_nm` 很小，物体仍可能在指间翻转。有目标姿态时也检查目标端的力矩。把力矩、已预检的搬运路径和步数一起比较，最后用两指实测接触与试提确认。
 

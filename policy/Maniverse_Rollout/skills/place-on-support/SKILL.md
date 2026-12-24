@@ -16,3 +16,5 @@ description: 叠放、悬挂或放入支座时，判断物体是否已经获得�
 有具名功能帧时，可用 object_move_target 的 functional_target 计算目标物体姿态。若有 propose_placement，可用这个姿态和允许的调整范围寻找接近承托面的落点与进入方向。候选有 placement_id 时，可用它筛选抓法、计算移动目标并交给 place；否则一起使用该候选的物体姿态和进入偏移。编号只表示已采样的几何意图，仍需检查运动、真实支撑与释放；重新开始运行后需重新查询。
 
 夹持变化后，按实测物体相对工具的姿态重查进场。收到 `entry_motion_preview_input` 时可交给 `preview_motion`。终点腕部或张爪空间不足时，在任务允许的平面偏移内用 `lateral_adjust_m` 比较落点。已有 `recommended_place_action` 时，执行后复测支撑、释放和撤腕。
+
+若使用多指灵巧手，释放阶段优先通过 `place` 或 `move(kind="hand", preshape="open")` 分段展开五指；如手指贴靠碗沿或狭窄槽位，先执行 `move(kind="disengage", label=...)` 沿接触外法线撤离，确认无勾带后再回位。

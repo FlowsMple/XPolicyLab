@@ -84,12 +84,13 @@ DEFAULTS = {
     "mock_policy": False,
     "prompt_caching": True,
     "postmortem": None,
+    "flash_plan": None,
 }
 
 POSTMORTEM_DEFAULTS = {
     "max_retries": 1,
     "max_api_calls": 6,
-    "max_reported_tokens": 250000,
+    "max_reported_tokens": 4000000,
     "wall_seconds": 360,
     "max_output_tokens": 4096,
     "review_final_attempt": True,
@@ -232,6 +233,16 @@ def validate(values):
             if type(value) is not int or value < minimum:
                 raise ValueError(f"postmortem.{name} must be an integer >= {minimum}")
         job["postmortem"] = settings
+    if job["flash_plan"] is not None:
+        from .runtime.symbolic_plan import validate_symbolic_plan
+
+        fp = job["flash_plan"]
+        if isinstance(fp, dict):
+            validate_symbolic_plan(fp)
+        elif isinstance(fp, str) and fp.strip():
+            job["flash_plan"] = fp.strip()
+        else:
+            raise ValueError("flash_plan must be a non-empty file path string or a validated symbolic plan mapping")
     if job["adapter"] == NATIVE and job["privileged"] is None:
         # Legacy JSON jobs included the available camera matrices in their public observation.
         job["options"] = {"public_camera_calibration": True, **job["options"]}
@@ -269,7 +280,7 @@ def load_deployment(path, instruction):
             "multi_turn", "keep_image_turns", "max_history_turns", "reasoning_effort",
             "program_tool",
             "max_output_tokens", "request_seconds", "api_retries", "memory",
-            "mock_qwen", "mock_policy", "prompt_caching",
+            "mock_qwen", "mock_policy", "prompt_caching", "flash_plan",
         ),
         "policy",
     )

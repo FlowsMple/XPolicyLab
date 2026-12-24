@@ -18,3 +18,5 @@ description: 推、拉、转动有约束的部件时，根据实测关节进度�
 有边缘抓取工具时，把实测关节名称和最终目标传入 `propose_edge_grasp`，选择预览覆盖所需行程的接触点。已验证的 push 候选直接交给 `move(kind=touch)`；它会在接近前闭合空爪。确认推面接触后，向 `articulate` 一次提交最终关节目标，控制器会分段执行、复测和缩短受阻的运动。已达到目标容差时转入下一项任务。
 
 如果两片活动部件快要合拢，可从外侧检查是否有一对相向表面落在夹爪行程内。有 `clamp` 时，可用这个接触模式筛选会把关节压向目标端点的夹法。逐段夹合后，复测关节和两侧实际载荷，再决定能否把整件物体提起。
+
+若当前机器人为多指灵巧手（`observation` 包含 `hand_geometry`），把实测 `joint` 与 `joint_target` 传入 `propose_hand_grasp`（支持 `push_point`、`flat_palm`、`hook`、`precision_pinch`、`power_wrap`）。推压/钩拉类候选先调用 `move(kind="touch", candidate_id=...)` 自动预塑形并建立确认受力，捏持类候选调用 `move(kind="pick", candidate_id=...)` 建立抓持，随后统一交给 `move(kind="articulate", ...)` 完成分段驱动；结束后用 `move(kind="disengage", label=..., joint=...)` 安全松指并沿法线撤离。
