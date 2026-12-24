@@ -57,7 +57,7 @@ DEFAULTS = {
     "agy_persistent": True,
     "agy_checkpoint_mode": "inline",
     "agy_image_mode": "smart",
-    "agy_max_session_tokens": 200_000,
+    "agy_max_session_tokens": 450_000,
     "agy_adaptive_effort": False,
     "multi_turn": False,
     "keep_image_turns": 2,
