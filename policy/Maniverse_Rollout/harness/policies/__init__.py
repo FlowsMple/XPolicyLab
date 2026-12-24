@@ -38,7 +38,10 @@ def normalize_usage(raw_usage: Any) -> dict[str, int] | None:
     inp, out = raw_usage.get("input_tokens"), raw_usage.get("output_tokens")
     if type(inp) is not int or inp < 0 or type(out) is not int or out < 0:
         return None
-    cache_read = raw_usage.get("cache_read_input_tokens", raw_usage.get("cache_read_tokens", 0))
+    cache_read = raw_usage.get("cache_read_input_tokens", raw_usage.get("cache_read_tokens"))
+    if cache_read is None:
+        details = raw_usage.get("input_tokens_details")
+        cache_read = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
     cache_create = raw_usage.get("cache_creation_input_tokens", raw_usage.get("cache_creation_tokens", 0))
     if type(cache_read) is not int or cache_read < 0 or type(cache_create) is not int or cache_create < 0:
         return None
@@ -155,12 +158,37 @@ def _build_anthropic_messages(job, output, key_file, system_prompt, output_token
         output=output, request_seconds=job["request_seconds"],
         output_tokens=output_tokens if output_tokens is not None else job["max_output_tokens"],
         system_prompt=system_prompt, prompt_caching=job.get("prompt_caching", True),
+        multi_turn=job.get("multi_turn", False),
+        keep_image_turns=job.get("keep_image_turns", 2),
+        max_history_turns=job.get("max_history_turns", 12),
+    )
+
+
+def _build_openai_responses_ws(job, output, key_file, system_prompt, output_tokens):
+    from .responses_ws import DEFAULT_RESPONSES_WS_URL, ResponsesWSPolicy
+
+    key = load_api_key(
+        key_file,
+        env_var=job.get("api_key_env"),
+        default_env="OPENAI_API_KEY",
+        key_name="openai",
+    )
+    return ResponsesWSPolicy(
+        api_key=key,
+        model=job["model"],
+        base_url=job.get("base_url") or DEFAULT_RESPONSES_WS_URL,
+        output=output,
+        request_seconds=job["request_seconds"],
+        output_tokens=output_tokens if output_tokens is not None else job["max_output_tokens"],
+        system_prompt=system_prompt,
+        reasoning_effort=job.get("reasoning_effort"),
     )
 
 
 register_policy_provider("antigravity_cli", _build_antigravity_cli)
 register_policy_provider("qwen", _build_anthropic_messages)
 register_policy_provider("anthropic_compatible", _build_anthropic_messages)
+register_policy_provider("openai_responses_ws", _build_openai_responses_ws)
 
 
 def build_policy(

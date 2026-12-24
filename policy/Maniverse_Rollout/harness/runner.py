@@ -18,6 +18,10 @@ from .contracts import (
     check_running, is_stopped,
 )
 from .runtime.action_receipt import RECEIPT_LIMIT, compact_action_receipt, resolved_pose_actions
+from .runtime.program_tool import (
+    PROGRAM_TOOL, ProgramRunner, allowed_program_tools, normalize_program_tool_config,
+    program_tool_declaration,
+)
 from .runtime.progress import PhysicalProgress
 from .runtime.experience import previous_record, stage_budget
 from .runtime.query_context import (
@@ -149,6 +153,14 @@ def prepare_interface(environment, job, output, modes, skills):
     if spec.simultaneous_key and not callable(getattr(environment, "step_group", None)):
         raise ValueError("environment_declares_simultaneous_actions_without_step_group")
     tools = [spec.action, *builtin, *(available[k] for k in requested if k in available)]
+    program_cfg = normalize_program_tool_config(job.get("program_tool"))
+    if program_cfg.enabled:
+        if PROGRAM_TOOL in available or spec.action.name == PROGRAM_TOOL:
+            raise ValueError("conflicting_environment_tools")
+        allowed = allowed_program_tools(
+            program_cfg, (tool.name for tool in tools), action_name=spec.action.name,
+        )
+        tools.append(program_tool_declaration(program_cfg, allowed))
     validators = {}
     for tool in tools:
         Draft202012Validator.check_schema(tool.schema)
@@ -210,6 +222,10 @@ class Episode:
         self.geometry_cache_hits = 0
         self.deterministic_checkpoints_passed = 0
         self.deterministic_checkpoints_failed = 0
+        self.program_executions = 0
+        self.program_subcalls = 0
+        self._active_validators = {}
+        self._active_read_names = set()
         self.feedback = Feedback()
         self.ticks = self.actions = 0
         self.history = deque(maxlen=6)
@@ -872,7 +888,124 @@ class Episode:
                 break
         return report
 
+    def _validate_tool_args(self, name, args, validators):
+        if name not in validators:
+            detail = args.get("error", "Unknown or disabled tool.") if isinstance(args, dict) else "Unknown or disabled tool."
+            raise RejectedAction(detail)
+        invalid = next(validators[name].iter_errors(args), None)
+        if invalid is not None:
+            path = list(invalid.absolute_path)
+            details = {"argument_path": path, "constraint": invalid.validator}
+            if len(path) == 1 and path[0] in validators[name].schema.get("properties", {}):
+                prop = validators[name].schema["properties"][path[0]]
+                if "type" in prop:
+                    details["expected_type"] = prop["type"]
+                if path[0] not in validators[name].schema.get("required", []):
+                    details["recovery"] = ("Use the declared JSON type for this property. "
+                                           "If the operation permits its default, omit the property.")
+            raise RejectedAction(invalid.message[:500], **details)
+
+    def _record_read_side_effects(self, name, args, result, serialized, request, call_index, *, batch=False, origin=None):
+        model_result = result
+        if name in self._active_read_names and isinstance(result, dict) and name != READ_QUERY_RESULT.name:
+            if name == "inspect_geometry":
+                self.remember_joint_inventory(args, result, self.ticks)
+            if name in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover"):
+                self.remember_candidates(result, name, args)
+            timing = environment_transfer_timing(self.env) if name in (
+                "propose_grasp", "propose_edge_grasp", "propose_functional_transfer") else None
+            evidence = planning_evidence(name, result, remaining_ticks=self.job["max_ticks"] - self.ticks,
+                                         query=args, native_timing=timing,
+                                         transfer_observations=self.transfer_timing_observations)
+            if (self.query_cache is not None and name in PLANNING_TOOLS and len(serialized) > RECEIPT_LIMIT
+                    and READ_QUERY_RESULT.name in self._active_validators):
+                result_id = f"{self.ticks}/{request}/{call_index}"
+                evidence = self.query_cache.planning_receipt(result_id, result, serialized, evidence, self.ticks)
+                model_result = evidence
+            if evidence:
+                plan_row = {"tool": name, "input": args, "request": request, **evidence}
+                if batch or origin is not None:
+                    plan_row["call_index"] = call_index
+                if origin is not None:
+                    plan_row["origin"] = origin
+                self.plan_results.append(plan_row)
+        return model_result
+
+    def _execute_program(self, args, request, skills, outcome):
+        cfg = normalize_program_tool_config(self.job.get("program_tool"))
+        if not cfg.enabled:
+            raise RejectedAction("program_tool_disabled")
+        allowed = allowed_program_tools(
+            cfg, self._active_validators.keys(), action_name=self.spec.action.name,
+        )
+        self.program_executions += 1
+        sub_counter = 0
+
+        def host_call(sub_name, sub_args):
+            nonlocal sub_counter
+            idx = sub_counter
+            sub_counter += 1
+            self.program_subcalls += 1
+            call_tag = f"p{idx}"
+            before = self.ticks
+            row = {
+                "request": request,
+                "tool": sub_name,
+                "input": sub_args,
+                "before_tick": before,
+                "call_index": call_tag,
+                "program_call_index": idx,
+                "origin": "program",
+            }
+            trace_event(self.trace, "decision", row)
+            rejected_exc = None
+            try:
+                self._validate_tool_args(sub_name, sub_args, self._active_validators)
+                first_image = len(self.attachments)
+                result = self.dispatch(sub_name, sub_args, request, skills, outcome)
+                if len(self.attachments) > first_image:
+                    pictures = [
+                        replace(image, name=f"Program {idx + 1} ({sub_name}): {image.name}")
+                        for image in self.attachments[first_image:]
+                    ]
+                    self.attachments[first_image:] = pictures
+                    row["images"] = [image.name for image in pictures]
+            except RejectedAction as error:
+                rejected_exc = error
+                result = error.report()
+            serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            if rejected_exc is None:
+                self._record_read_side_effects(
+                    sub_name, sub_args, result, serialized, request, call_tag, origin="program",
+                )
+            row.update(after_tick=self.ticks, result=result)
+            self.record_result("result", row)
+            if rejected_exc is not None:
+                raise rejected_exc
+            return result
+
+        def should_stop():
+            if self.feedback.terminated:
+                return "episode_terminated"
+            if self.feedback.truncated:
+                return "episode_truncated"
+            if self.ticks >= self.job["max_ticks"]:
+                return "environment_step_budget"
+            return None
+
+        runner = ProgramRunner(
+            cfg,
+            allowed,
+            host_call,
+            should_stop=should_stop,
+            check_running=lambda: check_running(self.output, self.deadline),
+        )
+        with measure_seconds(self.timing_seconds, "program_execution"):
+            return runner.run(args["source"], timeout_s=args.get("timeout_s"), deadline=self.deadline)
+
     def dispatch(self, name, args, request, skills, outcome):
+        if name == PROGRAM_TOOL:
+            return self._execute_program(args, request, skills, outcome)
         if name == self.spec.action.name:
             return self.execute([args])
         if name == "submit_trajectory":
@@ -952,6 +1085,8 @@ class Episode:
             read_names.add("read_skill")
         if "inspect_failed_video" in validators:
             read_names.add("inspect_failed_video")
+        self._active_validators = validators
+        self._active_read_names = read_names
         while not (self.feedback.terminated or self.feedback.truncated):
             check_running(self.output, self.deadline)
             if self.ticks >= self.job["max_ticks"]:
@@ -1014,20 +1149,7 @@ class Episode:
                     if mixed:
                         raise RejectedAction("Independent registered reads may share one observation and one "
                                              "memory note. Submit actions, skill updates or termination alone.")
-                    if name not in validators:
-                        raise RejectedAction(args.get("error", "Unknown or disabled tool."))
-                    invalid = next(validators[name].iter_errors(args), None)
-                    if invalid is not None:
-                        path = list(invalid.absolute_path)
-                        details = {"argument_path": path, "constraint": invalid.validator}
-                        if len(path) == 1 and path[0] in validators[name].schema.get("properties", {}):
-                            prop = validators[name].schema["properties"][path[0]]
-                            if "type" in prop:
-                                details["expected_type"] = prop["type"]
-                            if path[0] not in validators[name].schema.get("required", []):
-                                details["recovery"] = ("Use the declared JSON type for this property. "
-                                                       "If the operation permits its default, omit the property.")
-                        raise RejectedAction(invalid.message[:500], **details)
+                    self._validate_tool_args(name, args, validators)
                     first_image = len(self.attachments)
                     result = self.dispatch(name, args, request, skills, outcome)
                     if batch and len(self.attachments) > first_image:
@@ -1038,25 +1160,9 @@ class Episode:
                 except RejectedAction as error:
                     result = error.report()
                 serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
-                model_result = result
-                if name in read_names and isinstance(result, dict) and name != READ_QUERY_RESULT.name:
-                    if name == "inspect_geometry":
-                        self.remember_joint_inventory(args, result, self.ticks)
-                    if name in ("propose_grasp", "propose_edge_grasp", "compute_grasp", "propose_functional_transfer", "propose_handover"):
-                        self.remember_candidates(result, name, args)
-                    timing = environment_transfer_timing(self.env) if name in (
-                        "propose_grasp", "propose_edge_grasp", "propose_functional_transfer") else None
-                    evidence = planning_evidence(name, result, remaining_ticks=self.job["max_ticks"] - self.ticks,
-                                                 query=args, native_timing=timing,
-                                                 transfer_observations=self.transfer_timing_observations)
-                    if (self.query_cache is not None and name in PLANNING_TOOLS and len(serialized) > RECEIPT_LIMIT
-                            and READ_QUERY_RESULT.name in validators):
-                        result_id = f"{self.ticks}/{request}/{index}"
-                        evidence = self.query_cache.planning_receipt(result_id, result, serialized, evidence, self.ticks)
-                        model_result = evidence
-                    if evidence:
-                        self.plan_results.append({"tool": name, "input": args, "request": request,
-                                                  **({"call_index": index} if batch else {}), **evidence})
+                model_result = self._record_read_side_effects(
+                    name, args, result, serialized, request, index, batch=batch,
+                )
                 row.update(after_tick=self.ticks, result=result)
                 self.record_result("result", row)
                 result_view = model_result
@@ -1065,7 +1171,7 @@ class Episode:
                         and ((name == "inspect_geometry" and "bounds" in result)
                              or (name == "fit_functional_feature" and arguments_key(args) in self.query_cache.features))):
                     public["geometry_cached"] = True
-                elif (len(serialized) > RECEIPT_LIMIT and name != "read_skill"
+                elif (len(serialized) > RECEIPT_LIMIT and name not in ("read_skill", PROGRAM_TOOL)
                       and not (self.query_cache is not None and name in PLANNING_TOOLS)):
                     result_view = compact_action_receipt(result)
                 summary = {**public, "result": result_view}
@@ -1178,6 +1284,8 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
             "policy_calls_per_executed_group": policy.usage["api_calls"] / episode.actions if episode.actions else None,
             "deterministic_checkpoints_passed": episode.deterministic_checkpoints_passed,
             "deterministic_checkpoints_failed": episode.deterministic_checkpoints_failed,
+            "program_executions": episode.program_executions,
+            "program_subcalls": episode.program_subcalls,
         },
         candidate_success=(outcome["status"] == "finished" and feedback.success is True
                            and ticks > 0 and recording.get("complete") is True),

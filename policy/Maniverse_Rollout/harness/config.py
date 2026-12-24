@@ -1,5 +1,6 @@
 """Normalize a deployment and a per-run instruction into a reproducible harness job."""
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,8 +32,16 @@ def _default_workspace_root() -> Path:
 ROOT = _default_workspace_root()
 NATIVE = "src.Maniverse_Rollout.adapters.robodojo:RoboDojo"
 ANNOTATION = "src.Maniverse_Rollout.adapters.grasp_annotation:GraspAnnotation"
-PROVIDERS = ("qwen", "anthropic_compatible", "antigravity_cli")
+PROVIDERS = ("qwen", "anthropic_compatible", "antigravity_cli", "openai_responses_ws")
 AGY_CHECKPOINT_MODES = ("inline", "isolated")
+REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+PROGRAM_TOOL_DEFAULTS = {
+    "enabled": False,
+    "allow_actions": False,
+    "max_calls": 24,
+    "max_timeout_s": 120.0,
+    "exclude_tools": [],
+}
 DEFAULTS = {
     "adapter": NATIVE,
     "options": {},
@@ -46,6 +55,10 @@ DEFAULTS = {
     "agy_effort": None,
     "agy_persistent": True,
     "agy_checkpoint_mode": "inline",
+    "multi_turn": False,
+    "keep_image_turns": 2,
+    "max_history_turns": 12,
+    "reasoning_effort": None,
     "seed": 42,
     "max_ticks": 8000,
     "max_api_calls": 96,
@@ -61,6 +74,8 @@ DEFAULTS = {
     "skills_directory": None,
     "memory": True,
     "parallelism": 1,
+    "warm_worker": False,
+    "program_tool": False,
     "mock_qwen": False,
     "mock_policy": False,
     "prompt_caching": True,
@@ -96,6 +111,7 @@ def validate(values):
     for name in (
         "max_ticks", "max_api_calls", "max_reported_tokens", "max_output_tokens",
         "request_seconds", "wall_seconds", "parallelism",
+        "keep_image_turns", "max_history_turns",
     ):
         if type(job[name]) is not int or job[name] < 1:
             raise ValueError(f"{name} must be a positive integer")
@@ -113,12 +129,15 @@ def validate(values):
     if job["provider"] not in PROVIDERS:
         raise ValueError(f"provider must be one of {list(PROVIDERS)}")
     if job["base_url"] is not None:
+        ws_provider = job["provider"] == "openai_responses_ws"
+        allowed_schemes = ("wss", "https") if ws_provider else ("https",)
+        scheme_desc = "a WSS or HTTPS" if ws_provider else "an HTTPS"
         if not isinstance(job["base_url"], str) or not job["base_url"].strip():
-            raise ValueError("base_url must be a nonempty HTTPS URL")
+            raise ValueError(f"base_url must be a nonempty {'WSS or HTTPS' if ws_provider else 'HTTPS'} URL")
         parsed = urlsplit(job["base_url"])
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+        if (parsed.scheme not in allowed_schemes or not parsed.hostname or parsed.username or parsed.password
                 or parsed.query or parsed.fragment):
-            raise ValueError("base_url must be an HTTPS endpoint without credentials, query or fragment")
+            raise ValueError(f"base_url must be {scheme_desc} endpoint without credentials, query or fragment")
     if job["api_key_env"] is not None:
         if not isinstance(job["api_key_env"], str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", job["api_key_env"]):
             raise ValueError("api_key_env must be a valid environment variable name")
@@ -132,6 +151,40 @@ def validate(values):
         raise ValueError("agy_persistent must be boolean")
     if job["agy_checkpoint_mode"] not in AGY_CHECKPOINT_MODES:
         raise ValueError(f"agy_checkpoint_mode must be one of {list(AGY_CHECKPOINT_MODES)}")
+    if type(job["multi_turn"]) is not bool:
+        raise ValueError("multi_turn must be boolean")
+    if job["reasoning_effort"] is not None and (
+        not isinstance(job["reasoning_effort"], str) or job["reasoning_effort"] not in REASONING_EFFORTS
+    ):
+        raise ValueError(f"reasoning_effort must be one of {list(REASONING_EFFORTS)}")
+    if type(job["warm_worker"]) is not bool:
+        raise ValueError("warm_worker must be boolean")
+    program_tool = job["program_tool"]
+    if type(program_tool) is bool:
+        if program_tool:
+            job["program_tool"] = {**PROGRAM_TOOL_DEFAULTS, "enabled": True, "exclude_tools": []}
+    elif isinstance(program_tool, dict):
+        pt_defaults = {**PROGRAM_TOOL_DEFAULTS, "exclude_tools": []}
+        pt_settings = pt_defaults | fields(program_tool, PROGRAM_TOOL_DEFAULTS, "program_tool")
+        if type(pt_settings["enabled"]) is not bool:
+            raise ValueError("program_tool.enabled must be boolean")
+        if type(pt_settings["allow_actions"]) is not bool:
+            raise ValueError("program_tool.allow_actions must be boolean")
+        if type(pt_settings["max_calls"]) is not int or pt_settings["max_calls"] < 1:
+            raise ValueError("program_tool.max_calls must be a positive integer")
+        max_timeout = pt_settings["max_timeout_s"]
+        if type(max_timeout) not in (int, float) or not math.isfinite(max_timeout) or max_timeout <= 0:
+            raise ValueError("program_tool.max_timeout_s must be a positive finite number")
+        pt_settings["max_timeout_s"] = float(max_timeout)
+        exclude = pt_settings["exclude_tools"]
+        if not isinstance(exclude, list) or not all(isinstance(s, str) and s.strip() for s in exclude):
+            raise ValueError("program_tool.exclude_tools must be a list of nonempty tool names")
+        if len(set(exclude)) != len(exclude):
+            raise ValueError("duplicate tool in program_tool.exclude_tools")
+        pt_settings["exclude_tools"] = list(exclude)
+        job["program_tool"] = pt_settings
+    else:
+        raise ValueError("program_tool must be boolean or a configuration mapping")
     if type(job["mock_qwen"]) is not bool:
         raise ValueError("mock_qwen must be boolean")
     if type(job["mock_policy"]) is not bool:
@@ -202,6 +255,8 @@ def load_deployment(path, instruction):
             "provider", "model", "base_url", "api_key_env",
             "agy_bin", "agy_sandbox", "agy_effort",
             "agy_persistent", "agy_checkpoint_mode",
+            "multi_turn", "keep_image_turns", "max_history_turns", "reasoning_effort",
+            "program_tool",
             "max_output_tokens", "request_seconds", "api_retries", "memory",
             "mock_qwen", "mock_policy", "prompt_caching",
         ),
@@ -210,9 +265,11 @@ def load_deployment(path, instruction):
     run = fields(
         cfg.get("run", {}),
         ("seed", "parallelism", "wall_seconds", "max_ticks", "max_api_calls",
-         "max_reported_tokens", "output_root"),
+         "max_reported_tokens", "output_root", "warm_worker", "program_tool"),
         "run",
     ).copy()
+    if "program_tool" in policy and "program_tool" in run:
+        raise ValueError("specify program_tool in either policy or run, not both")
     output = (base / Path(run.pop("output_root", ROOT / "data/rollout")).expanduser()).resolve()
     skills = fields(cfg.get("skills", {}), ("directory",), "skills").get("directory")
     privileged_cfg = cfg.get("privileged")

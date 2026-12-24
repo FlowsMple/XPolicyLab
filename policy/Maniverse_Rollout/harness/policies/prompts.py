@@ -166,6 +166,13 @@ def operating_notes(context, tools):
     tick = context.get("native_tick", context.get("observation", {}).get("native_tick"))
     fresh_lift = has_fresh_lift(progress, tick)
     notes = []
+    if "execute_program" in by_name:
+        notes.append(
+            "Use execute_program to batch dependent read/planning queries in one turn via tools.<name>(**kwargs) "
+            "and filter or compare candidates in Python (json, math, np are pre-imported).\n"
+            "Print concise findings or assign a JSON-serializable `output`; failed calls raise ProgramToolError "
+            "and remembered candidate_ids and cached measurements stay valid on the same tick."
+        )
     if "propose_support_motion" in by_name:
         notes.append("When a thin object lies flush or direct grasps are blocked, use propose_support_motion. "
                      "Check the predicted contact, exposed edge, wrist clearance and retreat before a short probe. "
