@@ -9,6 +9,7 @@ import time
 from jsonschema import Draft202012Validator
 
 from .artifacts import write_json
+from .runtime.experience import previous_record
 from .contracts import Image, RejectedAction, RetryablePolicyError, RolloutLimit, Tool, ToolResult
 from .runtime.skills import load_skills, skill_catalog, skill_for_prompt, skill_tool
 from .runtime.skill_updates import LESSON_FIELDS, apply_skill_update, recorded_failures, update_skill_tool
@@ -138,7 +139,7 @@ def _select_overview_camera(videos):
 
 
 def _evidence(source, report, failures=None):
-    stop = {key: report[key] for key in ("status", "reason", "model_reason", "model_outcome", "task_success",
+    stop = {key: report[key] for key in ("status", "reason", "failure_stage", "model_reason", "model_outcome", "task_success",
                                         "acknowledged_ticks", "model_usage", "total_model_usage") if key in report}
     evidence = {"termination": stop}
     for receipt_path in sorted(source.glob("api_*.json"))[-3:]:
@@ -161,10 +162,16 @@ def _evidence(source, report, failures=None):
                         continue
                     receipt = row.get("result") or {}
                     fields = ("arrived", "interrupted", "reason", "applied_ticks", "measured_tool_pose",
-                              "object_move", "position_error_m", "orientation_error_deg")
+                              "object_move", "position_error_m", "orientation_error_deg", "effect",
+                              "confirmed_collision_obstacles", "stopped_at_tick")
                     actions.append({"before_tick": row["before_tick"], "after_tick": row["after_tick"],
                                     "command": row.get("actions", row.get("input")),
                                     "receipt": {key: receipt[key] for key in fields if key in receipt}})
+    if trace.is_file():
+        history = previous_record(source)
+        for key in ("measured", "rejections"):
+            if history[key]:
+                evidence[key] = history[key]
     if actions:
         evidence["recent_actions"] = actions[-5:]
     memory = _json(source / "memory.json")
@@ -427,7 +434,12 @@ def run_campaign(
                 campaign["phase"] = "rollout"
                 write_json(output / "run.json", campaign)
                 previous = history[:-1] if next_plan and next_plan["decision"] == "retry" else history
-                write_json(path / "attempt_agent.json", {"agent": agent, "next_attempt": next_plan,
+                prior = {}
+                if next_plan and next_plan["decision"] == "retry":
+                    recorded = output / next_plan["source"]
+                    if (recorded / "recording" / "manifest.json").is_file():
+                        prior["previous_attempt"] = {"source_dir": str(recorded.resolve())}
+                write_json(path / "attempt_agent.json", {**prior, "agent": agent, "next_attempt": next_plan,
                                                          "previous_lessons": previous[-3:],
                                                          "previous_episode_memory": continued_memory})
                 episode = launch(job, path, key_file, slot=lease, resume=resume if attempt == 1 else None)

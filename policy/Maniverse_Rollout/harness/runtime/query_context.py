@@ -9,7 +9,7 @@ from .transfer_budget import compare_transfer_budget
 
 PLANNING_TOOLS = {
     "propose_grasp", "propose_edge_grasp", "propose_placement", "propose_functional_transfer",
-    "propose_handover", "compute_grasp", "assess_grasp", "preview_motion", "object_move_target",
+    "propose_handover", "compute_grasp", "assess_grasp", "preview_motion", "object_move_target", "propose_support_motion",
 }
 READ_QUERY_RESULT = Tool("read_query_result", "Read the complete original planning result for a result_id "
                          "shown at the current native tick. This does not rerun the planner.", {
@@ -122,6 +122,11 @@ class CurrentTickQueries:
                   "scope", "contact_prediction_scope", "predicted_contact_bodies", "previewed_joint_position",
                   "insertion_status", "entry_starts_outside_sampled_slot", "object_pose", "approach_offset_m",
                   "terminal_hand_clearance")
+        if "preview_motion_input" in result and "geometry" in result:
+            summary.update({k: result[k] for k in ("geometry", "friction", "support_label", "opening",
+                                                   "preview_motion_input", "mass_kg", "filtered") if k in result})
+            fields += ("kind", "expected_link", "contact_env_m", "contact_tool_m", "clearance_lower_bound_m",
+                       "estimate", "steps", "retreat_env", "push_env")
         for key in ("candidate", "candidates", "partial_candidates", "pickup_only_candidates"):
             rows = result.get(key)
             if key == "candidate" and isinstance(rows, dict):
@@ -211,6 +216,8 @@ def planning_evidence(name, result, *, remaining_ticks=None, query=None, native_
         evidence["held_landing_comparison"] = result["held_landing_comparison"]
     if name == "propose_edge_grasp" and result.get("cross_page_preview"):
         evidence["cross_page_preview"] = result["cross_page_preview"]
+    if name == "propose_support_motion":
+        evidence.update({key: result[key] for key in ("geometry", "friction", "preview_motion_input") if key in result})
     if name == "preview_motion":
         evidence.update({key: result[key] for key in ("feasible", "motion_ticks", "rejection") if key in result})
         if "recommended_candidate_id" in result:

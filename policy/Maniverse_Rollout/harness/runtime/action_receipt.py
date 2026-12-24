@@ -5,7 +5,8 @@ import math
 
 RECEIPT_LIMIT = 6000
 _FIRST = (
-    "pending_discarded", "pending_discard_reason", "checkpoint", "expectation_for_next_observation",
+    "pending_discarded", "pending_discard_reason", "pending_preflight", "checkpoint", "effect",
+    "expectation_for_next_observation", "settled_hold_ticks_skipped", "confirmed_collision_pairs",
     "interrupted", "rejected", "failed_stage", "reason", "arrived", "released", "detached",
     "independent_lift_confirmed", "joint", "target", "position", "arm", "label", "applied_ticks",
     "relative_pose", "relative_poses", "joint_replan", "frame", "measured_translation_m", "measured_rotation_vector_rad",
@@ -65,7 +66,7 @@ def _bounded(value, budget):
             if room < 64:
                 continue
             # Reserve space for several independent outcomes, including recovery instructions.
-            cap = 850 if key in ("arms", "relative_poses", "recovery", "rejection") else 420
+            cap = 850 if key in ("arms", "relative_poses", "recovery", "rejection", "effect", "pending_preflight") else 420
             result[key] = _bounded(value[key], min(room, cap))
         return result
     return "value exceeds summary budget"
