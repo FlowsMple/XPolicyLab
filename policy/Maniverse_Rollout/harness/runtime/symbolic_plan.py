@@ -31,6 +31,10 @@ _CANDIDATE_QUERY_TOOLS = frozenset({
 })
 
 
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(float(value))
+
+
 def _is_finite_seq(value: Any, length: int) -> bool:
     return (
         isinstance(value, (list, tuple))
@@ -324,9 +328,9 @@ def _build_symbolic_step(
                 val = src_in.get(meta_k)
             if val is not None:
                 step[meta_k] = val
-        if "approach_m" in src_in and "query_approach_m" not in step:
+        if _is_finite_number(src_in.get("approach_m")) and "query_approach_m" not in step:
             step["query_approach_m"] = float(src_in["approach_m"])
-        if "lift_m" in src_in and "query_lift_m" not in step:
+        if _is_finite_number(src_in.get("lift_m")) and "query_lift_m" not in step:
             step["query_lift_m"] = float(src_in["lift_m"])
 
         obj_pose = _pose_at_tick(timeline, before_tick, label)
@@ -567,10 +571,15 @@ def extract_symbolic_plan(
             elif isinstance(step.get("carry_label"), str) and step["carry_label"]:
                 carry = step["carry_label"]
                 prev_step = raw_steps[idx - 1][1] if idx > 0 else {}
+                prev_opening = prev_step.get("opening")
+                prev_closure = prev_step.get("closure")
                 just_closed = (
                     prev_step.get("arm") == arm
                     and prev_step.get("kind") in ("gripper", "hand")
-                    and (prev_step.get("opening", 1.0) <= 0.5 or prev_step.get("closure", 0.0) >= 0.5)
+                    and (
+                        (_is_finite_number(prev_opening) and float(prev_opening) <= 0.5)
+                        or (_is_finite_number(prev_closure) and float(prev_closure) >= 0.5)
+                    )
                 )
                 if just_closed and _pose_at_tick(timeline, before, carry) is not None:
                     step = _anchor_pose_step(step, before, carry)
@@ -591,7 +600,7 @@ def extract_symbolic_plan(
                 for _next_before, nxt in raw_steps[idx + 1 : idx + 4]:
                     if arm and nxt.get("arm") != arm:
                         continue
-                    if nxt.get("kind") == "gripper" and isinstance(nxt.get("opening"), (int, float)) and nxt["opening"] <= 0.5:
+                    if nxt.get("kind") == "gripper" and _is_finite_number(nxt.get("opening")) and float(nxt["opening"]) <= 0.5:
                         if isinstance(nxt.get("contact_label"), str) and nxt["contact_label"]:
                             anchor_target = nxt["contact_label"]
                             break
@@ -609,8 +618,8 @@ def extract_symbolic_plan(
                     if (
                         (not arm or prev_step.get("arm") == arm)
                         and prev_step.get("kind") == "gripper"
-                        and isinstance(prev_step.get("opening"), (int, float))
-                        and prev_step["opening"] >= 0.5
+                        and _is_finite_number(prev_step.get("opening"))
+                        and float(prev_step["opening"]) >= 0.5
                     ):
                         for _prev_before, earlier in reversed(raw_steps[max(0, idx - 3) : idx - 1]):
                             if arm and earlier.get("arm") != arm:

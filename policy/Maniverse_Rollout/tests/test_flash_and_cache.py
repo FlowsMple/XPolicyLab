@@ -607,7 +607,10 @@ class TestSymbolicPlanAndFlashReplay(unittest.TestCase):
                     "tool": "propose_hand_grasp",
                     "before_tick": 0,
                     "after_tick": 0,
-                    "input": {"arm": "left", "label": "box", "joint": "hinge_0", "joint_target": 1.5, "strategy": "push_point"},
+                    "input": {
+                        "arm": "left", "label": "box", "joint": "hinge_0", "joint_target": 1.5,
+                        "strategy": "push_point", "body": "link_a", "approach_m": None, "lift_m": None,
+                    },
                     "result": {"candidates": [{"candidate_id": "h0", "grasp_key": "hg_1", "arm": "left", "label": "box", "strategy": "push_point", "preshape": "point"}]},
                 },
                 {
@@ -652,6 +655,10 @@ class TestSymbolicPlanAndFlashReplay(unittest.TestCase):
             self.assertEqual(env.query_calls[0][0], "propose_hand_grasp")
             self.assertEqual(env.query_calls[0][1]["joint"], "hinge_0")
             self.assertEqual(env.query_calls[0][1]["joint_target"], 1.5)
+            # Compiled move(kind="touch") MUST strictly emit only {"arm", "kind", "candidate_id"} per robodojo schema
+            self.assertEqual(set(env.step_calls[0].keys()), {"arm", "kind", "candidate_id"})
+            self.assertEqual(set(env.step_calls[1].keys()), {"arm", "kind", "label", "joint", "joint_target"})
+            self.assertEqual(set(env.step_calls[2].keys()), {"arm", "kind", "label", "joint"})
 
         # 3. Fail closed to fallback LLM when a relative_object_pose anchor is missing from live scene_summary
         with tempfile.TemporaryDirectory() as td:
@@ -703,7 +710,7 @@ class TestSymbolicPlanAndFlashReplay(unittest.TestCase):
             chain_rows = [
                 {"event": "group_result", "before_tick": 0, "after_tick": 10, "actions": [{"kind": "pose", "arm": "left", "pose": [0.1, 0.1, 0.95, 1, 0, 0, 0]}], "result": {"arrived": True}},
                 {"event": "group_result", "before_tick": 10, "after_tick": 20, "actions": [{"kind": "pose", "arm": "left", "pose": [0.1, 0.1, 0.85, 1, 0, 0, 0]}], "result": {"arrived": True}},
-                {"event": "group_result", "before_tick": 20, "after_tick": 30, "actions": [{"kind": "gripper", "arm": "left", "opening": 0.0, "contact_label": "block"}], "result": {"arrived": True}},
+                {"event": "group_result", "before_tick": 20, "after_tick": 30, "actions": [{"kind": "gripper", "arm": "left", "opening": 0.0, "closure": None, "contact_label": "block"}], "result": {"arrived": True}},
                 {"event": "group_result", "before_tick": 30, "after_tick": 40, "actions": [{"kind": "pose", "arm": "left", "pose": [0.1, 0.1, 0.95, 1, 0, 0, 0], "carry_label": "block"}], "result": {"arrived": True}},
                 {"event": "group_result", "before_tick": 40, "after_tick": 50, "actions": [{"kind": "pose", "arm": "left", "pose": [0.5, 0.2, 0.95, 1, 0, 0, 0], "carry_label": "block"}], "result": {"arrived": True}},
                 {"event": "group_result", "before_tick": 50, "after_tick": 60, "actions": [{"kind": "pose", "arm": "left", "pose": [0.5, 0.2, 0.85, 1, 0, 0, 0], "carry_label": "block", "support_label": "tray"}], "result": {"arrived": True}},
@@ -714,6 +721,15 @@ class TestSymbolicPlanAndFlashReplay(unittest.TestCase):
             chain_plan = extract_symbolic_plan(src_chain)
             anchors = [s.get("anchor_label") for s in chain_plan["steps"]]
             self.assertEqual(anchors, ["block", "block", None, "block", "tray", "tray", None, "tray"])
+            # Also verify hand step with explicit opening=None and closure=None never raises TypeError
+            hand_none_dir = Path(td) / "ep_hand_none"
+            hand_none_dir.mkdir()
+            (hand_none_dir / "episode.json").write_text(json.dumps({"task_success": True, "instruction": "Lift.", "acknowledged_ticks": 20}), encoding="utf-8")
+            (hand_none_dir / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in [
+                {"event": "group_result", "before_tick": 0, "after_tick": 10, "actions": [{"kind": "hand", "arm": "left", "preshape": "power_wrap", "opening": None, "closure": None}], "result": {"applied_ticks": 10}},
+                {"event": "group_result", "before_tick": 10, "after_tick": 20, "actions": [{"kind": "pose", "arm": "left", "pose": [0.1, 0.1, 0.95, 1, 0, 0, 0], "carry_label": "block"}], "result": {"arrived": True}},
+            ]) + "\n", encoding="utf-8")
+            self.assertEqual(len(extract_symbolic_plan(hand_none_dir)["steps"]), 2)
 
 
 class TestAntigravityStandbyPrewarm(unittest.TestCase):

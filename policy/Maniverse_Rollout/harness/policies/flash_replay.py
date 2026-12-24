@@ -19,18 +19,21 @@ from ..runtime.symbolic_plan import (
 
 _ACTION_KEYS_BY_KIND: dict[str, frozenset[str]] = {
     "pick": frozenset({"arm", "kind", "candidate_id", "test_lift", "confirm_collision"}),
-    "touch": frozenset({"arm", "kind", "candidate_id", "body", "contact_body", "closure", "preshape", "confirm_collision"}),
-    "clamp": frozenset({"arm", "kind", "candidate_id", "confirm_collision"}),
+    "touch": frozenset({"arm", "kind", "candidate_id"}),
+    "clamp": frozenset({"arm", "kind", "candidate_id"}),
     "place": frozenset({
-        "arm", "kind", "label", "support_label", "object_pose", "approach_offset_m",
-        "support_normal_env", "release_opening", "confirm_collision", "via_poses",
+        "arm", "kind", "label", "support_label", "object_pose",
+        "approach_offset_m", "support_normal_env", "confirm_collision",
     }),
-    "pose": frozenset({"arm", "kind", "pose", "carry_label", "support_label", "via_poses", "confirm_collision"}),
-    "articulate": frozenset({"arm", "kind", "label", "joint", "joint_target", "axis_sign", "confirm_collision"}),
-    "disengage": frozenset({"arm", "kind", "label", "joint", "holding_arm", "check_opening", "confirm_collision"}),
-    "gripper": frozenset({"arm", "kind", "opening", "contact_label", "confirm_collision"}),
-    "hand": frozenset({"arm", "kind", "preshape", "closure", "fingers", "contact_label", "confirm_collision"}),
-    "home": frozenset({"arm", "kind", "confirm_collision"}),
+    "pose": frozenset({
+        "arm", "kind", "pose", "carry_label", "contact_label", "support_label",
+        "via_poses", "confirm_collision", "lift_position_m", "support_arm", "contact_surface",
+    }),
+    "articulate": frozenset({"arm", "kind", "label", "joint", "joint_target", "axis_sign"}),
+    "disengage": frozenset({"arm", "kind", "label", "joint", "holding_arm", "check_opening"}),
+    "gripper": frozenset({"arm", "kind", "opening", "contact_label", "preshape", "fingers", "confirm_collision"}),
+    "hand": frozenset({"arm", "kind", "preshape", "closure", "opening", "fingers", "contact_label", "confirm_collision"}),
+    "home": frozenset({"arm", "kind", "via_poses", "confirm_collision"}),
 }
 
 
