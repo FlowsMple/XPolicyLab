@@ -133,12 +133,176 @@ class _ScriptedFallbackPolicy:
 
 class TestConfigPostmortemAndFlash(unittest.TestCase):
     def test_postmortem_default_tokens_and_flash_plan_validation(self):
+        self.assertEqual(config.DEFAULTS["max_reported_tokens"], 48_000_000)
         self.assertEqual(config.POSTMORTEM_DEFAULTS["max_reported_tokens"], 4_000_000)
         valid_plan = {"schema_version": "1.0", "steps": [{"kind": "home", "arm": "left"}]}
         job = config.validate({"flash_plan": valid_plan})
         self.assertEqual(job["flash_plan"], valid_plan)
         with self.assertRaises(ValueError):
             config.validate({"flash_plan": {"schema_version": "9.9", "steps": []}})
+
+
+class TestStallDetectionGatesAndPlanPnpReceipts(unittest.TestCase):
+    def test_physical_progress_stall_detection_and_general_operating_notes(self):
+        from Maniverse_Rollout.harness.policies.prompts import operating_notes, proposal_notes
+        from Maniverse_Rollout.harness.runtime.progress import PhysicalProgress
+
+        prog = PhysicalProgress()
+        # Repeated articulate failures on the same joint with varying targets -> action_stall!
+        prog.observe(
+            [{"kind": "articulate", "arm": "left_arm", "label": "box", "joint": "hinge_a", "joint_target": 1.2}],
+            {"interrupted": "joint_progress_mismatch", "joint": "hinge_a", "initial": 1.59, "position": 1.597, "target": 1.2, "at_joint_limit": True, "joint_upper": 1.597},
+            ticks=40,
+            native_tick=40,
+        )
+        prog.observe(
+            [{"kind": "articulate", "arm": "left_arm", "label": "box", "joint": "hinge_a", "joint_target": 0.8}],
+            {"interrupted": "joint_progress_mismatch", "joint": "hinge_a", "initial": 1.597, "position": 1.597, "target": 0.8, "at_joint_limit": True, "joint_upper": 1.597},
+            ticks=40,
+            native_tick=80,
+        )
+        snap = prog.context()
+        self.assertEqual(len(snap.get("action_stalls", [])), 1)
+        stall = snap["action_stalls"][0]
+        self.assertEqual((stall["kind"], stall["arm"], stall["joint"], stall["attempts"]), ("articulate", "left_arm", "hinge_a", 2))
+        self.assertTrue(stall["zero_progress"])
+        self.assertTrue(stall["at_joint_limit"])
+        self.assertNotIn("candidate_id", json.dumps(snap))
+
+        # Repeated disengage failures with new_robot_contact -> tracked in repeated_failures + action_stalls
+        dis_cmd = [{"kind": "disengage", "arm": "left_arm", "label": "box", "joint": "hinge_a"}]
+        prog.observe(dis_cmd, {"interrupted": "new_robot_contact", "failed_stage": "withdraw", "detached": False, "joint": "hinge_a"}, ticks=20, native_tick=100)
+        prog.observe(dis_cmd, {"interrupted": "new_robot_contact", "failed_stage": "withdraw", "detached": False, "joint": "hinge_a"}, ticks=20, native_tick=120)
+        # Repeated hand preshape collision -> tracked in repeated_failures + action_stalls
+        hand_cmd = [{"kind": "hand", "arm": "left_arm", "preshape": "point"}]
+        prog.observe(hand_cmd, {"rejected": "scene_path_collision", "arm": "left_arm", "link": "finger", "obstacle": "box"}, ticks=0, native_tick=120)
+        prog.observe(hand_cmd, {"rejected": "scene_path_collision", "arm": "left_arm", "link": "finger", "obstacle": "box"}, ticks=0, native_tick=120)
+        snap = prog.context()
+        stall_kinds = {s["kind"] for s in snap["action_stalls"]}
+        self.assertEqual(stall_kinds, {"articulate", "disengage", "hand"})
+        self.assertGreaterEqual(len(snap["repeated_failures"]), 2)
+
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["articulate", "disengage", "hand", "home"]}}})
+        notes = "\n".join(operating_notes({
+            "physical_progress": snap,
+            "rejected_moves_at_current_tick": [
+                {"rejected": "all_trajectory_candidates_rejected"},
+                {"rejected": "all_trajectory_candidates_rejected"},
+            ],
+        }, [move_tool]))
+        self.assertIn("Repeated articulate stall", notes)
+        self.assertIn("Repeated disengage stall", notes)
+        self.assertIn("Repeated hand preshape collision", notes)
+        self.assertIn("Multiple trajectory candidate batches", notes)
+
+        # Successful disengage clears articulate + disengage stalls; clean pose clears hand stall
+        prog.observe(dis_cmd, {"detached": True, "contacts": [], "measured_opening": 1.0, "joint": "hinge_a"}, ticks=0, native_tick=120)
+        prog.observe([{"kind": "pose", "arm": "left_arm", "pose": [0.1, 0.2, 0.3, 1, 0, 0, 0]}], {"arrived": True}, ticks=10, native_tick=130)
+        self.assertNotIn("action_stalls", prog.context())
+
+        # plan_pick_and_place proposal_notes
+        pnp_fail = list(proposal_notes("plan_pick_and_place", {
+            "feasible": False, "time_budget_exhausted": True,
+            "grasp_rejections": {"left_arm": {"pregrasp/no_ik_solution": 12}},
+        }, {}, set()))
+        self.assertTrue(any("pregrasp IK" in n for n in pnp_fail))
+
+    def test_deterministic_gate_handles_hand_touch_and_disengage_fail_closed(self):
+        from Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
+
+        # Hand preshape group without `arrived` key passes when actions are hand-only and applied_ticks > 0
+        hand_ok = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            {"planned_ticks": 40, "applied_ticks": 40},
+            {},
+            {},
+            actions=[{"kind": "hand", "arm": "left_arm", "preshape": "point"}],
+        )
+        self.assertTrue(hand_ok["passed"])
+
+        # Bare execution without actions still fails closed!
+        bare_fail = evaluate_deterministic_gate({"require_arrived": True}, {"applied_ticks": 40}, {}, {})
+        self.assertFalse(bare_fail["passed"])
+
+        # Touch with contact_confirmed=True passes even if contact_approach stopped early (arrived=False)
+        touch_ok = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            {
+                "contact_confirmed": True,
+                "stages": [
+                    {"stage": "standoff", "result": {"arrived": True}},
+                    {"stage": "contact_approach", "result": {"arrived": False, "interrupted": "arrival_mismatch"}},
+                ],
+            },
+            {},
+            {},
+            actions=[{"kind": "touch", "arm": "left_arm", "candidate_id": "c1"}],
+        )
+        self.assertTrue(touch_ok["passed"])
+
+        # Touch with contact_confirmed=False FAILS CLOSED!
+        touch_fail = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            {
+                "contact_confirmed": False,
+                "stages": [{"stage": "contact_approach", "result": {"arrived": False}}],
+            },
+            {},
+            {},
+            actions=[{"kind": "touch", "arm": "left_arm", "candidate_id": "c1"}],
+        )
+        self.assertFalse(touch_fail["passed"])
+
+        # Disengage passes on detached=True and fails closed on detached=False
+        dis_ok = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            {"detached": True, "applied_ticks": 0},
+            {},
+            {},
+            actions=[{"kind": "disengage", "arm": "left_arm", "label": "box"}],
+        )
+        self.assertTrue(dis_ok["passed"])
+        dis_fail = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            {"detached": False, "applied_ticks": 20},
+            {},
+            {},
+            actions=[{"kind": "disengage", "arm": "left_arm", "label": "box"}],
+        )
+        self.assertFalse(dis_fail["passed"])
+
+    def test_query_context_preserves_plan_pick_and_place_receipt_and_evidence(self):
+        from Maniverse_Rollout.harness.runtime.query_context import planning_evidence
+
+        cache = CurrentTickQueries()
+        pnp_result = {
+            "feasible": True,
+            "native_tick": 0,
+            "label": "cube",
+            "arm": "right_arm",
+            "support_label": "mat",
+            "placement_id": "pl_0",
+            "placement_pose": [0.5, 0.2, 0.85, 1.0, 0.0, 0.0, 0.0],
+            "approach_offset_m": [0.0, 0.0, 0.06],
+            "estimated_motion_ticks": 420,
+            "execution_mode": "pick_place",
+            "grasp_candidate": {"candidate_id": "c_pnp", "grasp_key": "k_pnp", "arm": "right_arm", "label": "cube", "width_mm": 32.0},
+            "ready_submit_trajectory": {
+                "groups": [
+                    {"actions": [{"kind": "pick", "arm": "right_arm", "candidate_id": "c_pnp"}], "gate": {"require_arrived": True}},
+                    {"actions": [{"kind": "place", "arm": "right_arm", "label": "cube", "placement_id": "pl_0"}]},
+                ]
+            },
+            "bulky_debug": "x" * 7000,
+        }
+        ev = planning_evidence("plan_pick_and_place", pnp_result, query={"label": "cube"})
+        self.assertEqual(ev["placement_id"], "pl_0")
+        self.assertIn("ready_submit_trajectory", ev)
+        receipt = cache.planning_receipt("0/1/0", pnp_result, json.dumps(pnp_result), ev, 0)
+        self.assertIn("ready_submit_trajectory", receipt)
+        self.assertEqual(receipt["placement_pose"], [0.5, 0.2, 0.85, 1.0, 0.0, 0.0, 0.0])
+        self.assertEqual(receipt["grasp_candidate"]["candidate_id"], "c_pnp")
+        self.assertNotIn("bulky_debug", receipt)
 
 
 class TestPlanningCacheAndGateImageSkip(unittest.TestCase):
@@ -319,6 +483,237 @@ class TestSymbolicPlanAndFlashReplay(unittest.TestCase):
             receipt = json.loads((out / "flash_replay.json").read_text(encoding="utf-8"))
             self.assertTrue(receipt["fallback_triggered"])
             self.assertIn("interrupted", receipt["fallback_reason"])
+
+    def test_plan_pick_and_place_multi_group_submit_trajectory_and_dexterous_sequence_replay(self):
+        # 1. Multi-group submit_trajectory from plan_pick_and_place receipt (pick -> place with placement_id)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_ep = root / "ep_pnp"
+            src_ep.mkdir()
+            (src_ep / "episode.json").write_text(
+                json.dumps({"task_success": True, "instruction": "Pick cube to mat.", "acknowledged_ticks": 30}),
+                encoding="utf-8",
+            )
+            rec = src_ep / "recording"
+            rec.mkdir()
+            (rec / "object_states.json").write_text(
+                json.dumps({
+                    "frames": [
+                        {"native_tick": 0, "objects": {
+                            "cube_0": {"layout_label": "cube", "pose": [0.2, 0.1, 0.8, 1, 0, 0, 0]},
+                            "mat_0": {"layout_label": "mat", "pose": [0.5, 0.2, 0.8, 1, 0, 0, 0]},
+                        }},
+                        {"native_tick": 15, "objects": {
+                            "cube_0": {"layout_label": "cube", "pose": [0.2, 0.1, 0.9, 1, 0, 0, 0]},
+                            "mat_0": {"layout_label": "mat", "pose": [0.5, 0.2, 0.8, 1, 0, 0, 0]},
+                        }},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            pnp_rows = [
+                {
+                    "event": "result",
+                    "tool": "plan_pick_and_place",
+                    "before_tick": 0,
+                    "after_tick": 0,
+                    "input": {"label": "cube", "support_label": "mat", "arm": "auto"},
+                    "result": {
+                        "feasible": True,
+                        "label": "cube",
+                        "arm": "left",
+                        "support_label": "mat",
+                        "placement_id": "pl_42",
+                        "placement_pose": [0.5, 0.2, 0.85, 1.0, 0.0, 0.0, 0.0],
+                        "approach_offset_m": [0.0, 0.0, 0.06],
+                        "grasp_candidate": {
+                            "candidate_id": "pnp_cid_1",
+                            "grasp_key": "k_pnp",
+                            "arm": "left",
+                            "label": "cube",
+                            "working_point_env_m": [0.2, 0.1, 0.82],
+                            "tool_axis_env": [0.0, 0.0, -1.0],
+                            "jaw_axis_env": [0.0, 1.0, 0.0],
+                        },
+                    },
+                },
+                # Group 1 (pick) followed by Group 2 (place using placement_id from tick 0!)
+                {
+                    "event": "group_result",
+                    "before_tick": 0,
+                    "after_tick": 15,
+                    "actions": [{"kind": "pick", "arm": "left", "candidate_id": "pnp_cid_1"}],
+                    "result": {"arrived": True, "applied_ticks": 15},
+                },
+                {
+                    "event": "group_result",
+                    "before_tick": 15,
+                    "after_tick": 30,
+                    "actions": [{"kind": "place", "arm": "left", "label": "cube", "placement_id": "pl_42"}],
+                    "result": {"arrived": True, "applied_ticks": 15},
+                },
+            ]
+            (src_ep / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in pnp_rows) + "\n", encoding="utf-8")
+            plan = extract_symbolic_plan(src_ep)
+            self.assertEqual(len(plan["steps"]), 2)
+            self.assertEqual(plan["steps"][1]["support_label"], "mat")
+            self.assertAlmostEqual(plan["steps"][1]["relative_object_pose"][2], 0.05, places=5)
+            self.assertEqual(plan["steps"][1]["approach_offset_m"], [0.0, 0.0, 0.06])
+
+            # Replay on shifted scene -> 0 LLM calls!
+            env = _DummyEnv(object_shift=(-0.1, 0.05, 0.0))
+            fallback = _ScriptedFallbackPolicy([])
+            out = root / "replay_pnp"
+            out.mkdir()
+            flash = FlashReplayPolicy(plan, fallback, output=out)
+            job = config.validate({"tools": ["compute_grasp"], "max_ticks": 100, "max_api_calls": 10, "wall_seconds": 60, "request_seconds": 30})
+            outcome = run_episode(env, flash, job, out, time.monotonic() + 30.0)
+            self.assertTrue(outcome["task_success"])
+            self.assertEqual(fallback.calls, 0)
+            self.assertAlmostEqual(env.step_calls[-1]["object_pose"][0], 0.4, places=4)
+            self.assertAlmostEqual(env.step_calls[-1]["object_pose"][1], 0.25, places=4)
+
+        # 2. Dexterous touch -> articulate -> disengage sequence (preserving joint/joint_target & 0-tick detached disengage)
+        class _DexEnv(_DummyEnv):
+            def query(self, name, args):
+                self.query_calls.append((name, args))
+                if name == "propose_hand_grasp":
+                    return {"native_tick": self.tick, "candidates": [{"candidate_id": f"hcid_{self.tick}", "grasp_key": "hg_1"}]}
+                return super().query(name, args)
+
+            def step(self, action, **kwargs):
+                del kwargs
+                self.step_calls.append(action)
+                if action.get("kind") == "disengage":
+                    return StepResult(
+                        ticks=0,
+                        execution={"detached": True, "applied_ticks": 0},
+                        feedback=Feedback(terminated=True, success=True, reason="solved"),
+                    )
+                self.tick += 10
+                return StepResult(ticks=10, execution={"arrived": True, "applied_ticks": 10}, feedback=Feedback())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dex = root / "ep_dex"
+            src_dex.mkdir()
+            (src_dex / "episode.json").write_text(
+                json.dumps({"task_success": True, "instruction": "Open articulated latch.", "acknowledged_ticks": 30}),
+                encoding="utf-8",
+            )
+            dex_rows = [
+                {
+                    "event": "result",
+                    "tool": "propose_hand_grasp",
+                    "before_tick": 0,
+                    "after_tick": 0,
+                    "input": {"arm": "left", "label": "box", "joint": "hinge_0", "joint_target": 1.5, "strategy": "push_point"},
+                    "result": {"candidates": [{"candidate_id": "h0", "grasp_key": "hg_1", "arm": "left", "label": "box", "strategy": "push_point", "preshape": "point"}]},
+                },
+                {
+                    "event": "group_result",
+                    "before_tick": 0,
+                    "after_tick": 10,
+                    "actions": [{"kind": "touch", "arm": "left", "candidate_id": "h0"}],
+                    "result": {"contact_confirmed": True, "applied_ticks": 10},
+                },
+                {
+                    "event": "group_result",
+                    "before_tick": 10,
+                    "after_tick": 20,
+                    "actions": [{"kind": "articulate", "arm": "left", "label": "box", "joint": "hinge_0", "joint_target": 1.5}],
+                    "result": {"joint": "hinge_0", "position": 1.5, "applied_ticks": 10},
+                },
+                {
+                    "event": "result",
+                    "tool": "move",
+                    "before_tick": 20,
+                    "after_tick": 30,
+                    "input": {"kind": "disengage", "arm": "left", "label": "box", "joint": "hinge_0"},
+                    "result": {"detached": True, "applied_ticks": 10},
+                },
+            ]
+            (src_dex / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in dex_rows) + "\n", encoding="utf-8")
+            dex_plan = extract_symbolic_plan(src_dex)
+            self.assertEqual([s["kind"] for s in dex_plan["steps"]], ["touch", "articulate", "disengage"])
+            self.assertEqual(dex_plan["steps"][0]["joint"], "hinge_0")
+            self.assertEqual(dex_plan["steps"][0]["joint_target"], 1.5)
+            self.assertEqual(dex_plan["steps"][0]["strategy"], "push_point")
+
+            env = _DexEnv()
+            fallback = _ScriptedFallbackPolicy([])
+            out = root / "replay_dex"
+            out.mkdir()
+            flash = FlashReplayPolicy(dex_plan, fallback, output=out)
+            job = config.validate({"tools": ["propose_hand_grasp"], "max_ticks": 100, "max_api_calls": 10, "wall_seconds": 60, "request_seconds": 30})
+            outcome = run_episode(env, flash, job, out, time.monotonic() + 30.0)
+            self.assertTrue(outcome["task_success"])
+            self.assertEqual(fallback.calls, 0)
+            self.assertEqual(env.query_calls[0][0], "propose_hand_grasp")
+            self.assertEqual(env.query_calls[0][1]["joint"], "hinge_0")
+            self.assertEqual(env.query_calls[0][1]["joint_target"], 1.5)
+
+        # 3. Fail closed to fallback LLM when a relative_object_pose anchor is missing from live scene_summary
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            plan_missing = {
+                "schema_version": "1.0",
+                "steps": [{
+                    "kind": "place",
+                    "arm": "left",
+                    "label": "cube",
+                    "support_label": "missing_mat",
+                    "object_pose": [0.5, 0.2, 0.85, 1, 0, 0, 0],
+                    "relative_object_pose": [0.0, 0.0, 0.05, 1, 0, 0, 0],
+                }],
+            }
+            fallback = _ScriptedFallbackPolicy([[("move", {"kind": "home", "arm": "left"})]])
+            flash = FlashReplayPolicy(plan_missing, fallback, output=out)
+            calls = flash.decide(
+                {"native_tick": 0, "observation": {"scene_summary": {"cube": {"pose": [0, 0, 0, 1, 0, 0, 0]}}}},
+                (),
+                [Tool("move", "Move", {"type": "object", "properties": {}})],
+                deadline=time.monotonic() + 10.0,
+            )
+            self.assertEqual(calls, [("move", {"kind": "home", "arm": "left"})])
+            self.assertEqual(fallback.calls, 1)
+            self.assertTrue(flash._handed_off)
+
+        # 4. Multi-group raw_pose_chain from plan_pick_and_place anchors approach/grasp/lift to object and pre_place/place/retreat to support
+        with tempfile.TemporaryDirectory() as td:
+            src_chain = Path(td) / "ep_chain"
+            src_chain.mkdir()
+            (src_chain / "episode.json").write_text(
+                json.dumps({"task_success": True, "instruction": "Move block to tray.", "acknowledged_ticks": 80}),
+                encoding="utf-8",
+            )
+            rec = src_chain / "recording"
+            rec.mkdir()
+            (rec / "object_states.json").write_text(
+                json.dumps({
+                    "frames": [
+                        {"native_tick": 0, "objects": {
+                            "block_0": {"layout_label": "block", "pose": [0.1, 0.1, 0.8, 1, 0, 0, 0]},
+                            "tray_0": {"layout_label": "tray", "pose": [0.5, 0.2, 0.8, 1, 0, 0, 0]},
+                        }},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            chain_rows = [
+                {"event": "group_result", "before_tick": 0, "after_tick": 10, "actions": [{"kind": "pose", "arm": "left", "pose": [0.1, 0.1, 0.95, 1, 0, 0, 0]}], "result": {"arrived": True}},
+                {"event": "group_result", "before_tick": 10, "after_tick": 20, "actions": [{"kind": "pose", "arm": "left", "pose": [0.1, 0.1, 0.85, 1, 0, 0, 0]}], "result": {"arrived": True}},
+                {"event": "group_result", "before_tick": 20, "after_tick": 30, "actions": [{"kind": "gripper", "arm": "left", "opening": 0.0, "contact_label": "block"}], "result": {"arrived": True}},
+                {"event": "group_result", "before_tick": 30, "after_tick": 40, "actions": [{"kind": "pose", "arm": "left", "pose": [0.1, 0.1, 0.95, 1, 0, 0, 0], "carry_label": "block"}], "result": {"arrived": True}},
+                {"event": "group_result", "before_tick": 40, "after_tick": 50, "actions": [{"kind": "pose", "arm": "left", "pose": [0.5, 0.2, 0.95, 1, 0, 0, 0], "carry_label": "block"}], "result": {"arrived": True}},
+                {"event": "group_result", "before_tick": 50, "after_tick": 60, "actions": [{"kind": "pose", "arm": "left", "pose": [0.5, 0.2, 0.85, 1, 0, 0, 0], "carry_label": "block", "support_label": "tray"}], "result": {"arrived": True}},
+                {"event": "group_result", "before_tick": 60, "after_tick": 70, "actions": [{"kind": "gripper", "arm": "left", "opening": 1.0}], "result": {"arrived": True}},
+                {"event": "group_result", "before_tick": 70, "after_tick": 80, "actions": [{"kind": "pose", "arm": "left", "pose": [0.5, 0.2, 0.96, 1, 0, 0, 0]}], "result": {"arrived": True}},
+            ]
+            (src_chain / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in chain_rows) + "\n", encoding="utf-8")
+            chain_plan = extract_symbolic_plan(src_chain)
+            anchors = [s.get("anchor_label") for s in chain_plan["steps"]]
+            self.assertEqual(anchors, ["block", "block", None, "block", "tray", "tray", None, "tray"])
 
 
 class TestAntigravityStandbyPrewarm(unittest.TestCase):

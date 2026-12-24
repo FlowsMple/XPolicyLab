@@ -212,6 +212,27 @@ def _harvest_candidate_meta(
                     }
         return
 
+    if tool == "plan_pick_and_place" and isinstance(result.get("placement_id"), str):
+        pid = result["placement_id"]
+        placements_by_id[pid] = {
+            "placement_id": pid,
+            "label": result.get("label") or args.get("label"),
+            "support_label": result.get("support_label") or args.get("support_label"),
+            **({"object_pose": result["placement_pose"]} if _is_finite_seq(result.get("placement_pose"), 7) else {}),
+            **({"approach_offset_m": result["approach_offset_m"]} if _is_finite_seq(result.get("approach_offset_m"), 3) else {}),
+        }
+    elif tool == "propose_functional_transfer" and isinstance(result.get("options"), list):
+        for opt in result["options"]:
+            if not isinstance(opt, dict):
+                continue
+            pl = opt.get("placement")
+            if isinstance(pl, dict) and isinstance(pl.get("placement_id"), str):
+                placements_by_id[pl["placement_id"]] = {
+                    **pl,
+                    "label": pl.get("label") or args.get("label"),
+                    "support_label": pl.get("support_label") or args.get("support_label"),
+                }
+
     rows: list[dict[str, Any]] = []
     if isinstance(result.get("candidate_id"), str):
         rows.append(result)
@@ -271,9 +292,10 @@ def _build_symbolic_step(
         src_in = meta.get("source_input") if isinstance(meta.get("source_input"), dict) else {}
         label = meta.get("label") or src_in.get("label") or action.get("label")
         is_hand = (
-            kind == "touch"
-            or src_tool in ("propose_hand_grasp", "compute_hand_grasp")
+            src_tool in ("propose_hand_grasp", "compute_hand_grasp")
             or "preshape" in meta
+            or "preshape" in action
+            or (kind == "touch" and src_tool != "propose_edge_grasp")
         )
         step: dict[str, Any] = {
             "kind": kind,
@@ -281,18 +303,31 @@ def _build_symbolic_step(
             "label": label,
             "grasp_backend": "hand" if is_hand else "rigid",
         }
-        # Preserve auxiliary move flags (e.g. body, closure, approach_m)
-        for extra_k in ("body", "contact_body", "closure", "preshape", "approach_m", "lift_m", "confirm_collision"):
+        if src_tool:
+            step["source_tool"] = src_tool
+        # Preserve auxiliary move flags (e.g. body, closure, approach_m, test_lift)
+        for extra_k in ("body", "contact_body", "closure", "preshape", "approach_m", "lift_m",
+                        "test_lift", "confirm_collision"):
             if extra_k in action:
                 step[extra_k] = action[extra_k]
         if meta.get("grasp_key"):
             step["grasp_key"] = meta["grasp_key"]
-        if meta.get("strategy"):
-            step["strategy"] = meta["strategy"]
+        if meta.get("strategy") or src_in.get("strategy"):
+            step["strategy"] = meta.get("strategy") or src_in.get("strategy")
         if meta.get("preshape") and "preshape" not in step:
             step["preshape"] = meta["preshape"]
         if src_in.get("body") and "body" not in step:
             step["body"] = src_in["body"]
+        for meta_k in ("joint", "joint_target", "contact_mode", "axis_sign"):
+            val = meta.get(meta_k)
+            if val is None:
+                val = src_in.get(meta_k)
+            if val is not None:
+                step[meta_k] = val
+        if "approach_m" in src_in and "query_approach_m" not in step:
+            step["query_approach_m"] = float(src_in["approach_m"])
+        if "lift_m" in src_in and "query_lift_m" not in step:
+            step["query_lift_m"] = float(src_in["lift_m"])
 
         obj_pose = _pose_at_tick(timeline, before_tick, label)
         if is_hand:
@@ -310,10 +345,14 @@ def _build_symbolic_step(
                         step["local_point_m"] = world_to_local_point(obj_pose, list(pt))
                         step["local_finger_axis"] = world_to_local_vec(obj_pose, list(fa))
                         step["local_palm_normal"] = world_to_local_vec(obj_pose, list(pn))
-                if "approach_m" in src_in:
-                    step["query_approach_m"] = float(src_in["approach_m"])
-                if "lift_m" in src_in:
-                    step["query_lift_m"] = float(src_in["lift_m"])
+            elif obj_pose is not None:
+                pt = meta.get("point_env_m") or meta.get("working_point_env_m")
+                fa = meta.get("finger_axis_env")
+                pn = meta.get("palm_normal_env")
+                if _is_finite_seq(pt, 3) and _is_finite_seq(fa, 3) and _is_finite_seq(pn, 3):
+                    step["local_point_m"] = world_to_local_point(obj_pose, list(pt))
+                    step["local_finger_axis"] = world_to_local_vec(obj_pose, list(fa))
+                    step["local_palm_normal"] = world_to_local_vec(obj_pose, list(pn))
             tool_pose = meta.get("tool_pose") or meta.get("grasp_pose")
             if _is_finite_seq(tool_pose, 7):
                 step["world_tool_pose"] = [round(float(v), 6) for v in tool_pose]
@@ -335,10 +374,11 @@ def _build_symbolic_step(
                     step["local_point_m"] = [round(float(v), 6) for v in pt]
                     step["local_tool_axis"] = [round(float(v), 6) for v in ta]
                     step["local_jaw_axis"] = [round(float(v), 6) for v in ja]
-            if "approach_m" in src_in:
-                step["query_approach_m"] = float(src_in["approach_m"])
-            if "lift_m" in src_in:
-                step["query_lift_m"] = float(src_in["lift_m"])
+            tool_pose = meta.get("tool_pose") or meta.get("grasp_pose")
+            if _is_finite_seq(tool_pose, 7):
+                step["world_tool_pose"] = [round(float(v), 6) for v in tool_pose]
+                if obj_pose is not None:
+                    step["relative_tool_pose"] = relative_pose(obj_pose, list(tool_pose))
         return step
 
     if kind == "place":
@@ -482,7 +522,6 @@ def extract_symbolic_plan(
                 if step is not None:
                     raw_steps.append((before, step))
             candidates_by_id.clear()
-            placements_by_id.clear()
         elif event == "result" and tool == "move":
             before = int(row.get("before_tick") or 0)
             after = int(row.get("after_tick") or 0)
@@ -504,24 +543,83 @@ def extract_symbolic_plan(
                 if step is not None:
                     raw_steps.append((before, step))
             candidates_by_id.clear()
-            placements_by_id.clear()
 
-    # Post-pass: anchor transit `pose` steps carrying an object to the subsequent `place` support_label.
+    # Post-pass: anchor `pose` steps to relevant object/support frames (handles both
+    # pick->place transit poses and multi-group raw_pose_chain from plan_pick_and_place).
+    def _anchor_pose_step(step_dict: dict[str, Any], tick: int, anchor: str | None) -> dict[str, Any]:
+        if not anchor or not _is_finite_seq(step_dict.get("pose"), 7):
+            return step_dict
+        anc_pose = _pose_at_tick(timeline, tick, anchor)
+        if anc_pose is None:
+            return step_dict
+        return {
+            **step_dict,
+            "anchor_label": anchor,
+            "relative_tool_pose": relative_pose(anc_pose, list(step_dict["pose"])),
+        }
+
     steps: list[dict[str, Any]] = []
     for idx, (before, step) in enumerate(raw_steps):
-        if step.get("kind") == "pose" and step.get("carry_label") and "anchor_label" not in step:
-            carry = step["carry_label"]
-            for _next_before, nxt in raw_steps[idx + 1 :]:
-                if nxt.get("kind") == "place" and nxt.get("label") == carry and nxt.get("support_label"):
-                    sup = str(nxt["support_label"])
-                    sup_pose = _pose_at_tick(timeline, before, sup)
-                    if sup_pose is not None and _is_finite_seq(step.get("pose"), 7):
-                        step = {
-                            **step,
-                            "anchor_label": sup,
-                            "relative_tool_pose": relative_pose(sup_pose, list(step["pose"])),
-                        }
-                    break
+        if step.get("kind") == "pose" and "anchor_label" not in step and _is_finite_seq(step.get("pose"), 7):
+            arm = step.get("arm")
+            if isinstance(step.get("support_label"), str) and step["support_label"]:
+                step = _anchor_pose_step(step, before, step["support_label"])
+            elif isinstance(step.get("carry_label"), str) and step["carry_label"]:
+                carry = step["carry_label"]
+                prev_step = raw_steps[idx - 1][1] if idx > 0 else {}
+                just_closed = (
+                    prev_step.get("arm") == arm
+                    and prev_step.get("kind") in ("gripper", "hand")
+                    and (prev_step.get("opening", 1.0) <= 0.5 or prev_step.get("closure", 0.0) >= 0.5)
+                )
+                if just_closed and _pose_at_tick(timeline, before, carry) is not None:
+                    step = _anchor_pose_step(step, before, carry)
+                else:
+                    dest_sup = None
+                    for _next_before, nxt in raw_steps[idx + 1 :]:
+                        if nxt.get("kind") == "place" and nxt.get("label") == carry and nxt.get("support_label"):
+                            dest_sup = str(nxt["support_label"])
+                            break
+                        if nxt.get("kind") == "pose" and nxt.get("carry_label") == carry and nxt.get("support_label"):
+                            dest_sup = str(nxt["support_label"])
+                            break
+                    if dest_sup:
+                        step = _anchor_pose_step(step, before, dest_sup)
+            else:
+                # Pre-grasp approach/grasp poses before close/lift on same arm -> anchor to target object.
+                anchor_target = None
+                for _next_before, nxt in raw_steps[idx + 1 : idx + 4]:
+                    if arm and nxt.get("arm") != arm:
+                        continue
+                    if nxt.get("kind") == "gripper" and isinstance(nxt.get("opening"), (int, float)) and nxt["opening"] <= 0.5:
+                        if isinstance(nxt.get("contact_label"), str) and nxt["contact_label"]:
+                            anchor_target = nxt["contact_label"]
+                            break
+                    if nxt.get("kind") == "pose" and isinstance(nxt.get("carry_label"), str) and nxt["carry_label"]:
+                        anchor_target = nxt["carry_label"]
+                        break
+                    if nxt.get("kind") in ("pick", "touch", "clamp") and isinstance(nxt.get("label"), str) and nxt["label"]:
+                        anchor_target = nxt["label"]
+                        break
+                    if nxt.get("kind") not in ("pose", "gripper", "hand"):
+                        break
+                if anchor_target is None and idx >= 1:
+                    # Post-release retreat pose right after gripper open -> anchor to preceding support_label.
+                    prev_step = raw_steps[idx - 1][1]
+                    if (
+                        (not arm or prev_step.get("arm") == arm)
+                        and prev_step.get("kind") == "gripper"
+                        and isinstance(prev_step.get("opening"), (int, float))
+                        and prev_step["opening"] >= 0.5
+                    ):
+                        for _prev_before, earlier in reversed(raw_steps[max(0, idx - 3) : idx - 1]):
+                            if arm and earlier.get("arm") != arm:
+                                continue
+                            if isinstance(earlier.get("support_label"), str) and earlier["support_label"]:
+                                anchor_target = earlier["support_label"]
+                                break
+                if anchor_target:
+                    step = _anchor_pose_step(step, before, anchor_target)
         steps.append(step)
 
     plan: dict[str, Any] = {

@@ -138,7 +138,11 @@ class CurrentTickQueries:
                     or key in ("accepted", "reason", "rejected", "rejection", "scope", "next", "grasp_method",
                                "entry_tool_pose", "tool_pose", "arm", "label", "point_env_m", "support_normal_env",
                                "strategy", "preshape", "feasible", "rejected_summary", "screened_count",
-                               "object_dims_m", "object_center_env_m", "grasp", "placement", "pick_action", "place_action")):
+                               "object_dims_m", "object_center_env_m", "grasp", "placement", "pick_action", "place_action",
+                               "support_label", "placement_id", "placement_pose", "approach_offset_m",
+                               "grasp_candidate", "estimated_motion_ticks", "execution_mode",
+                               "ready_submit_trajectory", "ready_submit_trajectory_candidates",
+                               "best_partial_progress", "time_budget_exhausted")):
                 summary[key] = value
         fields = ("candidate_id", "grasp_key", "placement_id", "id", "input_index", "feasible", "actions",
                   "motion_ticks", "estimated_motion_ticks", "arm", "label", "holding_arm", "annotation_index", "flipped",
@@ -255,6 +259,19 @@ def planning_evidence(name, result, *, remaining_ticks=None, query=None, native_
         evidence.update({key: result[key] for key in ("accepted", "width_mm", "width_measured",
                                                        "aperture", "rejection", "kinematic_screened")
                          if key in result})
+    if name == "plan_pick_and_place":
+        evidence.update({key: result[key] for key in (
+            "feasible", "arm", "label", "support_label", "placement_id", "placement_pose",
+            "approach_offset_m", "estimated_motion_ticks", "execution_mode", "best_partial_progress",
+            "grasp_rejections", "transport_rejections", "place_rejections", "time_budget_exhausted",
+            "ready_submit_trajectory", "recommended_pre_action",
+        ) if key in result})
+        gc = result.get("grasp_candidate")
+        if isinstance(gc, dict):
+            evidence["grasp_candidate"] = {
+                k: gc[k] for k in ("candidate_id", "grasp_key", "arm", "label", "width_mm")
+                if k in gc
+            }
     candidates = result.get("candidates")
     if (name == "propose_edge_grasp" and isinstance(query, dict) and query.get("include_open_standoff")
             and isinstance(query.get("arm"), str) and isinstance(query.get("label"), str)):

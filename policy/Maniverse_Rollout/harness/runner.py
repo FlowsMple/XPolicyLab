@@ -968,6 +968,7 @@ class Episode:
                 observation = self.observe(include_images=False)
                 gate_verdict = evaluate_deterministic_gate(
                     gate, execution, self.progress.context(), observation.state,
+                    actions=group["actions"],
                 )
                 if gate_verdict["passed"]:
                     self.deterministic_checkpoints_passed += 1

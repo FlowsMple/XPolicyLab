@@ -147,7 +147,7 @@ def _receipt_two_jaw_state(report):
     return None
 
 
-def _check_arrived(exec_map, prog_map):
+def _check_arrived(exec_map, prog_map, actions=None):
     if exec_map.get("arrived") is False:
         return False, "execution reported arrived=False"
     arms = exec_map.get("arms")
@@ -155,6 +155,28 @@ def _check_arrived(exec_map, prog_map):
         for arm_name, sub in arms.items():
             if isinstance(sub, dict) and sub.get("arrived") is False:
                 return False, f"arm {arm_name!r} reported arrived=False"
+    action_kinds = [
+        a.get("kind") for a in (actions or ())
+        if isinstance(a, dict) and isinstance(a.get("kind"), str)
+    ]
+    all_touch = bool(action_kinds) and all(k == "touch" for k in action_kinds)
+    all_hand_or_gripper = bool(action_kinds) and all(k in ("hand", "gripper") for k in action_kinds)
+    all_disengage = bool(action_kinds) and all(k == "disengage" for k in action_kinds)
+
+    # Touch actions deliberately stop contact_approach early when contact is confirmed.
+    if all_touch or "contact_confirmed" in exec_map:
+        if exec_map.get("contact_confirmed") is True:
+            return True, None
+        if exec_map.get("contact_confirmed") is False:
+            return False, "touch did not confirm contact"
+
+    # Disengage actions report detached=True rather than arrived=True.
+    if all_disengage:
+        if exec_map.get("detached") is True:
+            return True, None
+        if exec_map.get("detached") is False:
+            return False, "disengage did not confirm detachment"
+
     stages = exec_map.get("stages")
     if isinstance(stages, list):
         for stage in stages:
@@ -172,6 +194,39 @@ def _check_arrived(exec_map, prog_map):
         ]
         if stage_arrivals and all(flag is True for flag in stage_arrivals):
             return True, None
+    # Hand preshape and gripper-only groups omit `arrived` upon clean completion; verify positive execution evidence.
+    if all_hand_or_gripper:
+        if isinstance(arms, dict) and arms:
+            arm_ok = all(
+                isinstance(sub, dict)
+                and not sub.get("rejected")
+                and not sub.get("interrupted")
+                and (
+                    (type(sub.get("applied_ticks")) is int and sub["applied_ticks"] > 0)
+                    or "measured_opening_normalized" in sub
+                    or "measured_opening" in sub
+                    or "target_closure" in sub
+                    or "preshape" in sub
+                )
+                for sub in arms.values()
+            )
+            if arm_ok:
+                return True, None
+        elif (
+            (type(exec_map.get("applied_ticks")) is int and exec_map["applied_ticks"] > 0)
+            or "measured_opening_normalized" in exec_map
+            or "measured_opening" in exec_map
+            or "target_closure" in exec_map
+            or "preshape" in exec_map
+        ):
+            return True, None
+    elif (
+        "preshape" in exec_map
+        and ("measured_opening_normalized" in exec_map or "target_closure" in exec_map)
+        and type(exec_map.get("applied_ticks")) is int
+        and exec_map["applied_ticks"] > 0
+    ):
+        return True, None
     last_group = _mapping(prog_map.get("last_group"))
     if last_group.get("status") not in ("rejected", "interrupted"):
         lg_arms = last_group.get("arms")
@@ -573,7 +628,7 @@ def _extract_error_values(exec_map, field):
     return None, f"missing measured {field}"
 
 
-def evaluate_deterministic_gate(gate, execution, progress, observation) -> dict:
+def evaluate_deterministic_gate(gate, execution, progress, observation, *, actions=None) -> dict:
     """Evaluate a deterministic group gate fail-closed against execution, progress, and observation."""
     if not isinstance(gate, dict):
         return {
@@ -602,7 +657,7 @@ def evaluate_deterministic_gate(gate, execution, progress, observation) -> dict:
         failures.append("require_arrived: must be boolean")
     elif gate.get("require_arrived", True) is True:
         checked.append("require_arrived")
-        ok, detail = _check_arrived(exec_map, prog_map)
+        ok, detail = _check_arrived(exec_map, prog_map, actions=actions)
         if not ok:
             failures.append(f"require_arrived: {detail}")
 

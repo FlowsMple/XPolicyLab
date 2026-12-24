@@ -18,19 +18,23 @@ from ..runtime.symbolic_plan import (
 )
 
 _ACTION_KEYS_BY_KIND: dict[str, frozenset[str]] = {
-    "pick": frozenset({"arm", "kind", "candidate_id", "confirm_collision"}),
+    "pick": frozenset({"arm", "kind", "candidate_id", "test_lift", "confirm_collision"}),
     "touch": frozenset({"arm", "kind", "candidate_id", "body", "contact_body", "closure", "preshape", "confirm_collision"}),
     "clamp": frozenset({"arm", "kind", "candidate_id", "confirm_collision"}),
     "place": frozenset({
         "arm", "kind", "label", "support_label", "object_pose", "approach_offset_m",
-        "release_opening", "confirm_collision", "via_poses",
+        "support_normal_env", "release_opening", "confirm_collision", "via_poses",
     }),
-    "pose": frozenset({"arm", "kind", "pose", "carry_label", "via_poses", "confirm_collision"}),
+    "pose": frozenset({"arm", "kind", "pose", "carry_label", "support_label", "via_poses", "confirm_collision"}),
+    "articulate": frozenset({"arm", "kind", "label", "joint", "joint_target", "axis_sign", "confirm_collision"}),
+    "disengage": frozenset({"arm", "kind", "label", "joint", "holding_arm", "check_opening", "confirm_collision"}),
+    "gripper": frozenset({"arm", "kind", "opening", "contact_label", "confirm_collision"}),
+    "hand": frozenset({"arm", "kind", "preshape", "closure", "fingers", "contact_label", "confirm_collision"}),
+    "home": frozenset({"arm", "kind", "confirm_collision"}),
 }
 
 
-def _row_has_failure(row: dict[str, Any]) -> str | None:
-    res = row.get("result")
+def _result_has_failure(res: Any, *, tool: Any = None) -> str | None:
     if not isinstance(res, dict):
         return None
     if res.get("rejected"):
@@ -41,11 +45,26 @@ def _row_has_failure(row: dict[str, Any]) -> str | None:
         return f"interrupted:{res.get('reason') or res.get('interrupted')}"
     if res.get("arrived") is False:
         return "move_not_arrived"
-    if res.get("applied_ticks") == 0 and row.get("tool") in ("move", "submit_trajectory"):
+    if (
+        res.get("applied_ticks") == 0
+        and tool in ("move", "submit_trajectory")
+        and res.get("detached") is not True
+        and res.get("arrived") is not True
+    ):
         return "zero_applied_ticks"
     if res.get("feasible") is False:
         return "query_infeasible"
+    groups = res.get("groups")
+    if isinstance(groups, list):
+        for group in groups:
+            issue = _result_has_failure(group, tool="move")
+            if issue is not None:
+                return issue
     return None
+
+
+def _row_has_failure(row: dict[str, Any]) -> str | None:
+    return _result_has_failure(row.get("result"), tool=row.get("tool"))
 
 
 def _extract_candidate_id(result: dict[str, Any], preferred_key: str | None = None) -> str | None:
@@ -53,9 +72,10 @@ def _extract_candidate_id(result: dict[str, Any], preferred_key: str | None = No
         return None
     if isinstance(result.get("candidate_id"), str) and result["candidate_id"]:
         return result["candidate_id"]
-    cand = result.get("candidate")
-    if isinstance(cand, dict) and isinstance(cand.get("candidate_id"), str) and cand["candidate_id"]:
-        return cand["candidate_id"]
+    for key in ("candidate", "grasp_candidate", "grasp"):
+        cand = result.get(key)
+        if isinstance(cand, dict) and isinstance(cand.get("candidate_id"), str) and cand["candidate_id"]:
+            return cand["candidate_id"]
     cands = result.get("candidates")
     if isinstance(cands, list) and cands:
         if preferred_key:
@@ -208,6 +228,14 @@ class FlashReplayPolicy:
                     qargs["strategy"] = step["strategy"]
                 if step.get("body"):
                     qargs["body"] = step["body"]
+                if step.get("joint"):
+                    qargs["joint"] = step["joint"]
+                if step.get("joint_target") is not None:
+                    qargs["joint_target"] = step["joint_target"]
+                if "query_approach_m" in step:
+                    qargs["approach_m"] = step["query_approach_m"]
+                if "query_lift_m" in step:
+                    qargs["lift_m"] = step["query_lift_m"]
                 return "propose_hand_grasp", qargs
             return None
 
@@ -232,11 +260,34 @@ class FlashReplayPolicy:
             if "query_lift_m" in step:
                 qargs["lift_m"] = step["query_lift_m"]
             return "compute_grasp", qargs
+        prefer_edge = (
+            step.get("source_tool") == "propose_edge_grasp"
+            or step.get("joint") is not None
+            or step.get("contact_mode") is not None
+        )
+        if prefer_edge and "propose_edge_grasp" in tool_names and label:
+            qargs = {"arm": arm, "label": label}
+            if step.get("joint"):
+                qargs["joint"] = step["joint"]
+            if step.get("joint_target") is not None:
+                qargs["joint_target"] = step["joint_target"]
+            if step.get("contact_mode"):
+                qargs["contact_mode"] = step["contact_mode"]
+            return "propose_edge_grasp", qargs
         if "propose_grasp" in tool_names and label:
             qargs = {"arm": arm, "label": label}
             if step.get("grasp_key"):
                 qargs["preferred_grasp_key"] = step["grasp_key"]
             return "propose_grasp", qargs
+        if "propose_edge_grasp" in tool_names and label:
+            qargs = {"arm": arm, "label": label}
+            if step.get("joint"):
+                qargs["joint"] = step["joint"]
+            if step.get("joint_target") is not None:
+                qargs["joint_target"] = step["joint_target"]
+            if step.get("contact_mode"):
+                qargs["contact_mode"] = step["contact_mode"]
+            return "propose_edge_grasp", qargs
         return None
 
     def _compile_move_action(
@@ -262,8 +313,9 @@ class FlashReplayPolicy:
             rel = step.get("relative_object_pose")
             if isinstance(sup, str) and sup and rel is not None:
                 sup_entry = scene_summary.get(sup)
-                if isinstance(sup_entry, dict) and isinstance(sup_entry.get("pose"), list) and len(sup_entry["pose"]) == 7:
-                    action["object_pose"] = apply_relative_pose(sup_entry["pose"], rel)
+                if not (isinstance(sup_entry, dict) and isinstance(sup_entry.get("pose"), list) and len(sup_entry["pose"]) == 7):
+                    return None
+                action["object_pose"] = apply_relative_pose(sup_entry["pose"], rel)
             return action
 
         if kind == "pose":
@@ -273,11 +325,15 @@ class FlashReplayPolicy:
             rel = step.get("relative_tool_pose")
             if isinstance(anchor, str) and anchor and rel is not None:
                 anc_entry = scene_summary.get(anchor)
-                if isinstance(anc_entry, dict) and isinstance(anc_entry.get("pose"), list) and len(anc_entry["pose"]) == 7:
-                    action["pose"] = apply_relative_pose(anc_entry["pose"], rel)
+                if not (isinstance(anc_entry, dict) and isinstance(anc_entry.get("pose"), list) and len(anc_entry["pose"]) == 7):
+                    return None
+                action["pose"] = apply_relative_pose(anc_entry["pose"], rel)
             return action
 
         # Direct symbolic action (articulate, disengage, gripper, hand, home, navigate)
+        allowed = _ACTION_KEYS_BY_KIND.get(kind)
+        if allowed is not None:
+            return {k: v for k, v in step.items() if k in allowed}
         return dict(step)
 
     def decide(

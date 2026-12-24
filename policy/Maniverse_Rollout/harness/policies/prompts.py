@@ -145,6 +145,20 @@ def proposal_notes(name, result, tools, kinds):
         if result.get("held_landing_comparison") and "place" in kinds:
             yield ("If recommended_place_action reaches the intended landing, use it and verify "
                    "measured support, release and withdrawal.")
+    if name == "plan_pick_and_place":
+        if result.get("feasible") is True and result.get("ready_submit_trajectory"):
+            yield "Submit ready_submit_trajectory directly to submit_trajectory at this native tick."
+        elif result.get("feasible") is False:
+            g_rej = result.get("grasp_rejections")
+            pregrasp_no_ik = isinstance(g_rej, dict) and any(
+                isinstance(v, dict) and any("pregrasp/no_ik_solution" in str(k) for k in v)
+                for v in g_rej.values()
+            )
+            if pregrasp_no_ik or result.get("time_budget_exhausted"):
+                yield ("plan_pick_and_place hit pregrasp IK limits or its planning time budget. "
+                       "Inspect best_partial_progress and stage rejections; try an explicit arm or smaller "
+                       "approach_m/lift_m via assess_grasp or propose_edge_grasp, or consider a handover "
+                       "instead of repeating the same broad query.")
     if result.get("transfer_budget"):
         yield ("Compare costs for complete routes. A pickup-only subtotal leaves delivery, gripper "
                "operations and any return travel to price against remaining_ticks.")
@@ -296,6 +310,36 @@ def operating_notes(context, tools):
         if "gripper" in kinds:
             notes.append("If an empty hand has clearance and needs a different opening for the approach, "
                          "adjust its gripper alone, then reobserve the measured joints and retry from the new state.")
+    stalls = progress.get("action_stalls")
+    if isinstance(stalls, list) and stalls:
+        stall_kinds = {row.get("kind") for row in stalls if isinstance(row, dict)}
+        if "articulate" in stall_kinds:
+            notes.append(
+                "Repeated articulate stall detected: compare the measured joint position against its declared "
+                "lower/upper limits. If the joint is already at/near its limit or showed near-zero motion, "
+                "stop retrying articulate with different targets; disengage or re-contact from a new angle."
+            )
+        if "disengage" in stall_kinds:
+            notes.append(
+                "Repeated disengage stall detected: do not repeat the identical disengage command. "
+                "Inspect active contacts, change hand posture if trapped, or retreat along a screened collision-free waypoint."
+            )
+        if "hand" in stall_kinds:
+            notes.append(
+                "Repeated hand preshape collision detected: move the wrist slightly clear of nearby surfaces "
+                "before changing finger preshape."
+            )
+        if "home" in stall_kinds:
+            notes.append(
+                "Repeated home stall detected: clear nearby contact via disengage or a short collision-free "
+                "retreat waypoint before calling home."
+            )
+    if sum(1 for row in rejected_moves if isinstance(row, dict)
+           and row.get("rejected") == "all_trajectory_candidates_rejected") >= 2:
+        notes.append(
+            "Multiple trajectory candidate batches were rejected at this tick. Inspect contacts and current clearance, "
+            "then isolate one simple single-arm recovery move instead of submitting another large candidate batch."
+        )
     return list(dict.fromkeys(notes))
 
 

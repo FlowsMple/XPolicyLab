@@ -7,6 +7,15 @@ from math import isfinite
 _GRIP_LOSS = {"articulated_carry_contact_lost", "carry_grip_load_lost", "two_finger_contact_missing"}
 _SUPPORT_LOSS = {"support_contact_lost", "support_lost_on_release", "support_lost_on_retreat"}
 GRASP_FAILURES = frozenset(_GRIP_LOSS | {"object_did_not_follow_lift", "object_slip", "payload_still_supported"})
+_ARTICULATION_FAILURES = frozenset({
+    "joint_progress_mismatch", "hand_contact_on_moving_link_required",
+    "joint_limit_reached", "no_joint_progress",
+    "joint_moved_away_from_target", "contact_lost_during_arc",
+})
+_DISENGAGE_FAILURES = frozenset({
+    "new_robot_contact", "object_or_joint_drift", "disengage_no_contact_with_object",
+    "holding_arm_or_grasp_drift", "holding_arm_contact_lost",
+})
 _PASSIVE_SLIP = "passive_object_slip"
 _LIFT_CONTACT = {"payload_contact_with_other_arm", "payload_contact_during_lift"}
 _STOPS = {"step_limit", "environment_terminated", "environment_step_budget", "external_stop",
@@ -145,11 +154,14 @@ def _route(actions, report, primary, candidates, objects):
                 fields[f] = value
         kind = action.get("kind")
         has_target = ((kind == "articulate" and _number(action.get("joint_target")))
-                      or (kind == "gripper" and _number(action.get("opening"))))
+                      or (kind == "gripper" and _number(action.get("opening")))
+                      or (kind == "hand" and (_name(action.get("preshape")) is not None or _number(action.get("closure"))))
+                      or (kind == "disengage" and _name(action.get("label")) is not None))
         if not (key or fields or kind == "home" or has_target):
             return None
         for f in ("kind", "arm", "label", "carry_label", "contact_label", "support_label", "joint", "target",
-                  "joint_target", "axis_sign", "test_lift", "opening"):
+                  "joint_target", "axis_sign", "test_lift", "opening", "preshape", "closure",
+                  "check_opening", "holding_arm"):
             value = action.get(f)
             if _name(value) or _number(value) or type(value) is bool:
                 fields[f] = value
@@ -217,6 +229,7 @@ class PhysicalProgress:
     def __init__(self):
         self._objects = {}
         self._failures = deque(maxlen=12)
+        self._stalls = {}
         self._grasp_sites = {}
         self._failed_grasps = {}
         self._last_group = None
@@ -265,6 +278,7 @@ class PhysicalProgress:
         route_report = {**stage_report, **report}
         reason = rejected or interrupted or ("arrival_mismatch" if report.get("arrived") is False else None)
         self._observe_route(actions, passive or route_report, primary, candidates, reason, failed_command, ticks, native_tick)
+        self._observe_stall(actions, passive or route_report, primary, reason, ticks, native_tick)
         measured_noop = (not interrupted and primary.get("kind") == "disengage" and report.get("detached") is True
                          and report.get("contacts") == [] and _number(report.get("measured_opening")))
         if rejected or (not ticks and not measured_noop):
@@ -317,9 +331,9 @@ class PhysicalProgress:
         grip = obj["arms"].setdefault(arm, {"two_finger_contact": _UNKNOWN_FACT, "independent_lift": _UNKNOWN_FACT})
         changed = False
 
-        def record(target, field, status, **details):
+        def record(dest, field, status, **details):
             nonlocal changed
-            target[field] = {"status": status, "native_tick": tick, **details}
+            dest[field] = {"status": status, "native_tick": tick, **details}
             changed = True
 
         if key:
@@ -457,15 +471,92 @@ class PhysicalProgress:
         before = report.get("initial", report.get("joint_initial"))
         after = report.get("position", report.get("joint_observed"))
         if joint and _number(before) and _number(after):
-            record(obj["joints"], joint, "measured", initial=before, position=after)
+            extra = {"target": report["target"]} if _number(report.get("target")) else {}
+            record(obj["joints"], joint, "measured", initial=before, position=after, **extra)
         return changed
+
+    def _observe_stall(self, actions, report, primary, reason, ticks, tick):
+        """Track consecutive non-progressing failures by general (kind, arm, label, joint) pattern."""
+        if reason == _PASSIVE_SLIP:
+            return
+        if not reason:
+            if ticks or report.get("detached") is True or report.get("arrived") is True:
+                for action in actions:
+                    kind = _name(action.get("kind"))
+                    arm = _name(action.get("arm"))
+                    if not kind or not arm:
+                        continue
+                    label = (_name(action.get("label")) or _name(action.get("carry_label"))
+                             or _name(action.get("contact_label")) or _name(report.get("label")))
+                    joint = _name(action.get("joint")) or _name(report.get("joint"))
+                    self._stalls.pop((kind, arm, label, joint), None)
+                    if kind == "hand":
+                        for k in [k for k in self._stalls if k[0] == "hand" and k[1] == arm]:
+                            self._stalls.pop(k, None)
+                    elif kind == "disengage" and report.get("detached") is True:
+                        for k in [k for k in self._stalls if k[1] == arm and k[2] == label and k[0] in ("disengage", "articulate")]:
+                            self._stalls.pop(k, None)
+                    elif kind in ("pose", "home", "pick", "touch", "place") and ticks:
+                        for k in [k for k in self._stalls if k[1] == arm and k[0] in ("hand", "disengage")]:
+                            self._stalls.pop(k, None)
+            return
+        kind = _name(primary.get("kind"))
+        arm = _name(primary.get("arm"))
+        if not kind or not arm:
+            return
+        rejection = _mapping(report.get("rejection"))
+        code = _field(rejection, "rejected") or reason
+        label = (_name(report.get("label")) or _name(primary.get("label"))
+                 or _name(primary.get("carry_label")) or _name(primary.get("contact_label")))
+        joint = _name(report.get("joint")) or _name(primary.get("joint"))
+        sig = (kind, arm, label, joint)
+        old = self._stalls.get(sig)
+        reasons = list(old["reasons"]) if old else []
+        if code and code not in reasons:
+            reasons.append(code)
+            reasons = reasons[-4:]
+        entry = {
+            "kind": kind,
+            "arm": arm,
+            "attempts": (old["attempts"] + 1) if old else 1,
+            "reasons": reasons,
+            "last_reason": code,
+            "last_native_tick": tick,
+            "last_applied_ticks": ticks,
+        }
+        if label:
+            entry["label"] = label
+        if joint:
+            entry["joint"] = joint
+        stage = _name(report.get("failed_stage")) or _name(rejection.get("stage")) or _name(report.get("stage"))
+        if stage:
+            entry["failed_stage"] = stage
+        if kind == "articulate":
+            before = report.get("initial", report.get("joint_initial"))
+            after = report.get("position", report.get("joint_observed"))
+            target = report.get("target", primary.get("joint_target"))
+            if _number(before) and _number(after):
+                entry["last_initial"] = before
+                entry["last_position"] = after
+                entry["zero_progress"] = abs(after - before) < 0.015
+            if _number(target):
+                entry["last_target"] = target
+            if type(report.get("at_joint_limit")) is bool:
+                entry["at_joint_limit"] = report["at_joint_limit"]
+            for lim_k in ("joint_lower", "joint_upper"):
+                if _number(report.get(lim_k)):
+                    entry[lim_k] = report[lim_k]
+        self._stalls[sig] = entry
+        if len(self._stalls) > 8:
+            oldest = min(self._stalls, key=lambda k: self._stalls[k]["last_native_tick"])
+            self._stalls.pop(oldest, None)
 
     def _observe_route(self, actions, report, primary, candidates, reason, failed_command, ticks, tick):
         passive_slip = reason == _PASSIVE_SLIP
         route = None if passive_slip else _route(actions, report, primary, candidates, self._objects)
         if not reason:
-            if route and ticks and any(
-                    report.get(field) is True for field in ("arrived", "released", "independent_lift_confirmed")):
+            if route and (ticks or report.get("detached") is True) and any(
+                    report.get(field) is True for field in ("arrived", "released", "detached", "independent_lift_confirmed")):
                 self._failures = deque((row for row in self._failures if row["route"] != route), maxlen=12)
             return
         rejection = _mapping(report.get("rejection"))
@@ -473,11 +564,12 @@ class PhysicalProgress:
         stage = _name(report.get("failed_stage")) or _name(rejection.get("stage")) or _name(report.get("stage"))
         sites = _sites(report, reason, primary)
         if (not sites and not is_collision_reason(reason) and not passive_slip
-                and reason not in GRASP_FAILURES | _LIFT_CONTACT | _SUPPORT_LOSS):
+                and reason not in GRASP_FAILURES | _LIFT_CONTACT | _SUPPORT_LOSS | _ARTICULATION_FAILURES | _DISENGAGE_FAILURES):
             return
         failed_arm = _name(report.get("arm")) or _name(rejection.get("arm")) or _name(primary.get("arm"))
         stage_pose = _pose(failed_command.get("pose"), 7)
-        key = (route, reason, stage, stage_pose, sites, failed_arm) if route and (sites or reason in GRASP_FAILURES) else None
+        key_eligible = bool(sites or reason in GRASP_FAILURES | _ARTICULATION_FAILURES | _DISENGAGE_FAILURES)
+        key = (route, reason, stage, stage_pose, sites, failed_arm) if route and key_eligible else None
         old = next((row for row in self._failures if key is not None and row["key"] == key), None)
         if old:
             self._failures.remove(old)
@@ -515,12 +607,54 @@ class PhysicalProgress:
                                      "approach with the moving arm.")
             elif row["reason"] in _SUPPORT_LOSS:
                 entry["recovery"] = "Recheck load-bearing contact at the current pose before releasing or retreating."
+            elif row["reason"] in _ARTICULATION_FAILURES:
+                entry["recovery"] = ("Check measured joint position against its limits. If already at/near the limit "
+                                     "or motion was near zero, disengage or re-contact on the moving link instead of repeating articulate.")
+            elif row["reason"] in _DISENGAGE_FAILURES:
+                entry["recovery"] = ("Inspect active contacts before repeating disengage. Adjust hand posture or retreat "
+                                     "along a screened collision-free direction.")
             else:
                 entry["recovery"] = ("Keep any verified hold or placement. Recheck clearance at the current pose and "
                                      "approach via a different waypoint or use a different grasp.")
             (repeated if row["attempts"] > 1 else recent).append(entry)
         result = {"objects": self._objects, "last_group": self._last_group,
                   "recent_failures": recent[:4], "repeated_failures": repeated[:4]}
+        stalls = []
+        for row in sorted(self._stalls.values(), key=lambda r: (r["last_native_tick"], r["attempts"]), reverse=True):
+            if row["attempts"] < 2:
+                continue
+            item = dict(row)
+            if row["kind"] == "articulate":
+                item["recovery"] = (
+                    "Repeated articulate stall on this joint. Compare last_position against declared joint limits; "
+                    "if already at/near limit or zero_progress is true, stop retrying articulate with different targets "
+                    "and disengage or re-establish contact from a new approach."
+                )
+            elif row["kind"] == "disengage":
+                item["recovery"] = (
+                    "Repeated disengage stall. Stop repeating identical disengage; inspect contacts, adjust hand posture, "
+                    "or retreat along a screened collision-free path."
+                )
+            elif row["kind"] == "hand":
+                item["recovery"] = (
+                    "Repeated in-place hand preshape collision. Move the wrist slightly clear of nearby surfaces "
+                    "before changing preshape."
+                )
+            elif row["kind"] == "home":
+                item["recovery"] = (
+                    "Repeated home failure near contact. Clear active contact via disengage or a short "
+                    "collision-free retreat waypoint before calling home."
+                )
+            else:
+                item["recovery"] = (
+                    "Repeated failure on the same action pattern. Inspect contacts and current state, then change arm, "
+                    "approach, or strategy."
+                )
+            stalls.append(item)
+            if len(stalls) >= 3:
+                break
+        if stalls:
+            result["action_stalls"] = stalls
         if self._recovery_options:
             result["recovery_at_current_tick"] = self._recovery_options
         return deepcopy(result)

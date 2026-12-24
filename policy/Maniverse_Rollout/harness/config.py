@@ -66,7 +66,7 @@ DEFAULTS = {
     "seed": 42,
     "max_ticks": 8000,
     "max_api_calls": 96,
-    "max_reported_tokens": 12000000,
+    "max_reported_tokens": 48000000,
     "max_output_tokens": 49152,
     "request_seconds": 240,
     "wall_seconds": 3600,
