@@ -948,6 +948,8 @@ class Episode:
             self.record_result("group_result", {"request": submission, "group": number, "before_tick": before,
                                "after_tick": self.ticks, "actions": group["actions"], "result": execution})
             if number == len(groups):
+                if len(groups) >= 3 and isinstance(group.get("expectation"), str) and group["expectation"].strip():
+                    report["expectation_for_next_observation"] = group["expectation"]
                 break
             next_group = groups[number]
             if ("rejected" in execution or execution.get("interrupted") or execution.get("arrived") is False

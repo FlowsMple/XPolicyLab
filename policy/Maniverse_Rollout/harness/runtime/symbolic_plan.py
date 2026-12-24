@@ -271,7 +271,7 @@ def _execution_succeeded(res: Any) -> bool:
         return False
     if res.get("interrupted"):
         return False
-    if res.get("arrived") is False:
+    if res.get("arrived") is False and res.get("contact_confirmed") is not True:
         return False
     return True
 
@@ -556,11 +556,15 @@ def extract_symbolic_plan(
         anc_pose = _pose_at_tick(timeline, tick, anchor)
         if anc_pose is None:
             return step_dict
-        return {
+        anchored = {
             **step_dict,
             "anchor_label": anchor,
             "relative_tool_pose": relative_pose(anc_pose, list(step_dict["pose"])),
         }
+        via = step_dict.get("via_poses")
+        if isinstance(via, list) and via and all(_is_finite_seq(wp, 7) for wp in via):
+            anchored["relative_via_poses"] = [relative_pose(anc_pose, list(wp)) for wp in via]
+        return anchored
 
     steps: list[dict[str, Any]] = []
     for idx, (before, step) in enumerate(raw_steps):

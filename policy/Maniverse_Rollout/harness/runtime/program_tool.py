@@ -144,7 +144,8 @@ def program_tool_declaration(
         "JSON dict result or raises ProgramToolError(code, report) on rejection. "
         f"Permitted tools: {allowed_summary}. {action_note} "
         "Pre-imported helpers: json, math, np (if numpy is installed). "
-        "Use print() for concise stdout and optionally assign a JSON-serializable value to `output`. "
+        "Use print() incrementally inside loops for concise stdout (so partial results survive if timeout_s is reached) "
+        "and optionally assign a JSON-serializable value to `output`. "
         f"Limits: max {cfg.max_calls} tool calls, max timeout {cfg.max_timeout_s:g}s. "
         "Submit execute_program alone."
     )

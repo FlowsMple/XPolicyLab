@@ -46,7 +46,7 @@ def _result_has_failure(res: Any, *, tool: Any = None) -> str | None:
         return f"error:{res['error']}"
     if res.get("interrupted"):
         return f"interrupted:{res.get('reason') or res.get('interrupted')}"
-    if res.get("arrived") is False:
+    if res.get("arrived") is False and res.get("contact_confirmed") is not True:
         return "move_not_arrived"
     if (
         res.get("applied_ticks") == 0
@@ -331,6 +331,9 @@ class FlashReplayPolicy:
                 if not (isinstance(anc_entry, dict) and isinstance(anc_entry.get("pose"), list) and len(anc_entry["pose"]) == 7):
                     return None
                 action["pose"] = apply_relative_pose(anc_entry["pose"], rel)
+                rel_vias = step.get("relative_via_poses")
+                if isinstance(rel_vias, list) and rel_vias:
+                    action["via_poses"] = [apply_relative_pose(anc_entry["pose"], wp) for wp in rel_vias]
             return action
 
         # Direct symbolic action (articulate, disengage, gripper, hand, home, navigate)

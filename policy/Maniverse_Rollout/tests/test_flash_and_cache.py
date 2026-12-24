@@ -806,5 +806,149 @@ class TestAntigravityStandbyPrewarm(unittest.TestCase):
                 self.assertTrue(spawned[0].closed)
 
 
+class TestIter3HarnessAndFlashUpgrades(unittest.TestCase):
+    def test_flash_extract_and_replay_accept_touch_contact_confirmed_with_arrived_false_and_anchor_via_poses(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "ep_touch_via"
+            src.mkdir()
+            (src / "episode.json").write_text(
+                json.dumps({"task_success": True, "instruction": "Touch and reposition.", "acknowledged_ticks": 40}),
+                encoding="utf-8",
+            )
+            rec = src / "recording"
+            rec.mkdir()
+            (rec / "object_states.json").write_text(
+                json.dumps({
+                    "frames": [{
+                        "native_tick": 0,
+                        "objects": {"part_0": {"layout_label": "part", "pose": [0.1, 0.2, 0.8, 1, 0, 0, 0]}},
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            rows = [
+                {
+                    "event": "result",
+                    "tool": "propose_hand_grasp",
+                    "before_tick": 0,
+                    "after_tick": 0,
+                    "input": {"arm": "left", "label": "part", "joint": "j0", "joint_target": 1.2, "strategy": "push_point"},
+                    "result": {"candidates": [{"candidate_id": "c_t0", "grasp_key": "gk0", "arm": "left", "label": "part"}]},
+                },
+                {
+                    "event": "group_result",
+                    "before_tick": 0,
+                    "after_tick": 15,
+                    "actions": [{"kind": "touch", "arm": "left", "candidate_id": "c_t0"}],
+                    "result": {"contact_confirmed": True, "arrived": False, "applied_ticks": 15},
+                },
+                {
+                    "event": "group_result",
+                    "before_tick": 15,
+                    "after_tick": 30,
+                    "actions": [{
+                        "kind": "pose",
+                        "arm": "left",
+                        "pose": [0.1, 0.2, 0.95, 1, 0, 0, 0],
+                        "via_poses": [[0.1, 0.15, 1.0, 1, 0, 0, 0]],
+                        "support_label": "part",
+                    }],
+                    "result": {"arrived": True, "applied_ticks": 15},
+                },
+            ]
+            (src / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            plan = extract_symbolic_plan(src)
+            self.assertEqual([s["kind"] for s in plan["steps"]], ["touch", "pose"])
+            self.assertIn("relative_via_poses", plan["steps"][1])
+
+            # Replay against shifted part (+0.2 in X) and touch returning arrived=False, contact_confirmed=True
+            class _TouchViaEnv(_DummyEnv):
+                def observe(self, *, include_images=True):
+                    del include_images
+                    return Observation(
+                        {"native_tick": self.tick, "scene_summary": {"part": {"pose": [0.3, 0.2, 0.8, 1, 0, 0, 0]}}},
+                        (),
+                    )
+
+                def query(self, name, args):
+                    self.query_calls.append((name, dict(args)))
+                    if name == "propose_hand_grasp":
+                        return {"native_tick": self.tick, "candidates": [{"candidate_id": "live_t", "grasp_key": "gk0"}]}
+                    return super().query(name, args)
+
+                def step(self, action, *, max_ticks, deadline):
+                    del max_ticks, deadline
+                    self.step_calls.append(dict(action))
+                    self.tick += 10
+                    if action["kind"] == "touch":
+                        return StepResult(ticks=10, execution={"contact_confirmed": True, "arrived": False, "applied_ticks": 10}, feedback=Feedback())
+                    return StepResult(ticks=10, execution={"arrived": True, "applied_ticks": 10}, feedback=Feedback(terminated=True, success=True))
+
+            env = _TouchViaEnv()
+            fallback = _ScriptedFallbackPolicy([])
+            out = root / "replay"
+            out.mkdir()
+            flash = FlashReplayPolicy(plan, fallback, output=out)
+            job = config.validate({"tools": ["propose_hand_grasp"], "max_ticks": 100, "max_api_calls": 10, "wall_seconds": 60, "request_seconds": 30})
+            outcome = run_episode(env, flash, job, out, time.monotonic() + 30.0)
+            self.assertTrue(outcome["task_success"])
+            self.assertEqual(fallback.calls, 0)
+            self.assertAlmostEqual(env.step_calls[1]["pose"][0], 0.3, places=5)
+            self.assertAlmostEqual(env.step_calls[1]["via_poses"][0][0], 0.3, places=5)
+            self.assertAlmostEqual(env.step_calls[1]["via_poses"][0][1], 0.15, places=5)
+
+    def test_compute_hand_grasp_planning_evidence_and_multigroup_final_expectation_and_prompt_notes(self):
+        from Maniverse_Rollout.harness.policies.prompts import operating_notes
+        from Maniverse_Rollout.harness.runtime.query_context import planning_evidence
+        from Maniverse_Rollout.harness.runtime.trajectory import validate_groups
+
+        # 1. compute_hand_grasp & compute_grasp preserve candidate + poses in planning_evidence
+        chg = {
+            "feasible": True,
+            "arm": "left_arm",
+            "preshape": "point",
+            "computed_pregrasp_pose": [0.1, 0.2, 1.1, 1, 0, 0, 0],
+            "computed_grasp_pose": [0.1, 0.2, 1.0, 1, 0, 0, 0],
+            "candidate": {"candidate_id": "hg_99", "grasp_key": "k99", "arm": "left_arm", "preshape": "point"},
+        }
+        ev = planning_evidence("compute_hand_grasp", chg)
+        self.assertTrue(ev["feasible"])
+        self.assertEqual(ev["candidate"]["candidate_id"], "hg_99")
+        self.assertEqual(ev["computed_grasp_pose"], chg["computed_grasp_pose"])
+
+        # 2. 3-group gated trajectory accepts optional expectation on final group (2-group still forbids it)
+        g_gated = {"actions": [{"arm": "left", "kind": "pose"}], "gate": {"require_arrived": True}}
+        g_final_exp = {"actions": [{"arm": "left", "kind": "home"}], "expectation": "Arm parked cleanly."}
+        validate_groups([g_gated, g_gated, g_final_exp], "arm")
+        with self.assertRaises(Exception):
+            validate_groups([g_gated, g_final_exp], "arm")
+
+        # 3. operating_notes surfaces joint-limit and current-tick relative_replan_unavailable guidance only when active
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "articulate"]}}})
+        notes_active = "\n".join(operating_notes({
+            "native_tick": 100,
+            "rejected_moves_at_current_tick": [{"rejected": "joint_target_outside_range_or_joint_unknown"}],
+            "recent_decisions": [{
+                "tool": "submit_trajectory",
+                "before_tick": 80,
+                "after_tick": 100,
+                "result": {"pending_preflight": {"rejection": {"rejected": "relative_replan_unavailable"}}},
+            }],
+        }, [move_tool]))
+        self.assertIn("joint_target", notes_active)
+        self.assertIn("relative_pose", notes_active)
+        notes_stale = "\n".join(operating_notes({
+            "native_tick": 200,
+            "recent_decisions": [{
+                "tool": "submit_trajectory",
+                "before_tick": 80,
+                "after_tick": 100,
+                "result": {"pending_preflight": {"rejection": {"rejected": "relative_replan_unavailable"}}},
+            }],
+        }, [move_tool]))
+        self.assertNotIn("relative_pose", notes_stale)
+
+
 if __name__ == "__main__":
     unittest.main()

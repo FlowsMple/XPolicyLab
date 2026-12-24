@@ -27,7 +27,11 @@ GATE_SCHEMA = {
         "require_arrived": {
             "type": "boolean",
             "default": True,
-            "description": "Require confirmed arrival for the first group (default true).",
+            "description": (
+                "Require confirmed arrival for the group (default true; also passes on completed "
+                "hand/gripper preshapes, touch with contact_confirmed=true, and disengage with "
+                "detached=true). Never pass require_arrived=false without another enabled predicate."
+            ),
         },
         "require_holding": {
             "type": "string",
@@ -883,8 +887,6 @@ def validate_groups(groups, simultaneous_key, solo_action_schemas=()):
                     "Trajectories with more than two groups require a deterministic gate on every non-final group.",
                     group=index + 1,
                 )
-            if is_last and has_expectation:
-                raise RejectedAction("Provide expectation on non-final groups only.", group=index + 1)
         if len(group["actions"]) > 1:
             ids = [action.get(simultaneous_key) for action in group["actions"]]
             if None in ids or ids[0] == ids[1]:

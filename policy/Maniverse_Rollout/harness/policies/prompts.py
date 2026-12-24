@@ -193,7 +193,8 @@ def operating_notes(context, tools):
         notes.append(
             "Use execute_program to batch dependent read/planning queries in one turn via tools.<name>(**kwargs) "
             "and filter or compare candidates in Python (json, math, np are pre-imported).\n"
-            "Print concise findings or assign a JSON-serializable `output`; failed calls raise ProgramToolError "
+            "Print concise findings incrementally inside loops (so partial results survive if timeout_s is reached) "
+            "or assign a JSON-serializable `output`; failed calls raise ProgramToolError "
             "and remembered candidate_ids and cached measurements stay valid on the same tick."
         )
     if "plan_pick_and_place" in by_name:
@@ -315,6 +316,25 @@ def operating_notes(context, tools):
         rejection = result.get("rejection")
         if isinstance(rejection, dict):
             rejected.append(rejection.get("rejected"))
+    recent = context.get("recent_decisions")
+    if isinstance(recent, list) and recent:
+        last_row = recent[-1]
+        if isinstance(last_row, dict) and (tick is None or last_row.get("after_tick") == tick):
+            res = last_row.get("result")
+            if isinstance(res, dict):
+                pf = res.get("pending_preflight")
+                if isinstance(pf, dict) and isinstance(pf.get("rejection"), dict):
+                    rejected.append(pf["rejection"].get("rejected"))
+    if "joint_target_outside_range_or_joint_unknown" in rejected:
+        notes.append(
+            "A queried joint_target fell outside the joint's exact declared [lower, upper] bounds or the joint "
+            "name was unknown. Use exact [lower, upper] bounds from inspect_geometry without rounding past the limit."
+        )
+    if "relative_replan_unavailable" in rejected:
+        notes.append(
+            "A chained relative_pose failed kinematic preflight after the preceding move. Screen an explicit "
+            "reachable target pose or use touch/articulate instead of chaining pose -> relative_pose without screening."
+        )
     if "scene_collision_geometry_missing" in rejected:
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "
                      "depend on it, end_attempt with outcome=blocked and give the obstacle and motion stage.")

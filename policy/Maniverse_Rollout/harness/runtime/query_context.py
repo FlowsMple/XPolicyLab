@@ -259,6 +259,22 @@ def planning_evidence(name, result, *, remaining_ticks=None, query=None, native_
         evidence.update({key: result[key] for key in ("accepted", "width_mm", "width_measured",
                                                        "aperture", "rejection", "kinematic_screened")
                          if key in result})
+    if name in ("compute_hand_grasp", "compute_grasp"):
+        evidence.update({key: result[key] for key in (
+            "feasible", "arm", "label", "preshape", "candidate_id", "grasp_key",
+            "computed_pregrasp_pose", "computed_grasp_pose",
+            "pregrasp_pose", "tool_pose", "lift_pose", "rejected_summary",
+        ) if key in result})
+        cand = result.get("candidate")
+        if isinstance(cand, dict):
+            compact_cand = {
+                k: cand[k]
+                for k in ("candidate_id", "grasp_key", "arm", "label", "preshape",
+                          "pregrasp_pose", "tool_pose", "lift_pose")
+                if k in cand
+            }
+            if compact_cand:
+                evidence["candidate"] = compact_cand
     if name == "plan_pick_and_place":
         evidence.update({key: result[key] for key in (
             "feasible", "arm", "label", "support_label", "placement_id", "placement_pose",
