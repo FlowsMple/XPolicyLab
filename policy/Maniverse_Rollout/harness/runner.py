@@ -27,7 +27,9 @@ from .runtime.query_context import (
 from .runtime.recovery import RecoveryQueue, conditional_pickup_goals, grasp_query_origin
 from .runtime.skills import AGENT_INSTRUCTIONS, load_skills, skill_catalog, skill_for_prompt, skill_tool
 from .runtime.skill_updates import apply_skill_update, failure_evidence, update_skill_tool
-from .runtime.trajectory import CHECKPOINT, checkpoint_verdict, trajectory_tool, validate_groups
+from .runtime.trajectory import (
+    CHECKPOINT, checkpoint_verdict, evaluate_deterministic_gate, trajectory_tool, validate_groups,
+)
 from .runtime.transfer_budget import environment_transfer_timing, observed_transfer_timing
 
 END = Tool("end_attempt", "Finish with a reason and your observed outcome.", {
@@ -206,6 +208,8 @@ class Episode:
         self.read_calls = 0
         self.repeated_read_calls = 0
         self.geometry_cache_hits = 0
+        self.deterministic_checkpoints_passed = 0
+        self.deterministic_checkpoints_failed = 0
         self.feedback = Feedback()
         self.ticks = self.actions = 0
         self.history = deque(maxlen=6)
@@ -758,8 +762,9 @@ class Episode:
                                                        "result": summary})
         return summary
 
-    def review(self, groups, execution, submission, preflight=None):
-        observation = self.observe()
+    def review(self, groups, execution, submission, preflight=None, *, observation=None, gate_result=None):
+        if observation is None:
+            observation = self.observe()
         context = {"mode": "checkpoint", "task": self.spec.instruction, "native_tick": self.ticks,
                    "remaining_ticks": self.job["max_ticks"] - self.ticks,
                    "observation": observation.state, "image_names": [image.name for image in observation.images],
@@ -768,6 +773,8 @@ class Episode:
                    "physical_progress": self.progress.context(), **self.refresh_recovery()}
         if preflight is not None:
             context["pending_preflight"] = preflight
+        if gate_result is not None:
+            context["deterministic_gate"] = gate_result
         calls = []
         try:
             calls = self.request(context, observation.images, [CHECKPOINT])
@@ -778,8 +785,11 @@ class Episode:
                 verdict = {"decision": "REPLAN", "reason": "Invalid checkpoint response."}
         except RetryablePolicyError as error:
             verdict = {"decision": "REPLAN", "reason": str(error)}
-        trace_event(self.trace, "checkpoint", {"request": self.policy.usage["api_calls"],
-                    "submission": submission, "tick": self.ticks, "calls": calls, **verdict})
+        trace_row = {"request": self.policy.usage["api_calls"],
+                     "submission": submission, "tick": self.ticks, "calls": calls, **verdict}
+        if gate_result is not None:
+            trace_row["deterministic_gate"] = gate_result
+        trace_event(self.trace, "checkpoint", trace_row)
         return verdict
 
     def trajectory(self, plan, submission):
@@ -811,6 +821,44 @@ class Episode:
             if preflight is not None and preflight["feasible"] is not True:
                 report.update(pending_discarded=True, pending_discard_reason="pending_preflight_rejected",
                               pending_preflight=preflight)
+                break
+            gate = group.get("gate")
+            if gate is not None:
+                observation = self.observe()
+                gate_verdict = evaluate_deterministic_gate(
+                    gate, execution, self.progress.context(), observation.state,
+                )
+                if gate_verdict["passed"]:
+                    self.deterministic_checkpoints_passed += 1
+                    trace_event(self.trace, "checkpoint", {
+                        "request": submission, "submission": submission, "tick": self.ticks,
+                        "calls": [], **gate_verdict,
+                    })
+                    report["checkpoint"] = gate_verdict
+                    continue
+                self.deterministic_checkpoints_failed += 1
+                if gate.get("on_fail", "replan") == "checkpoint":
+                    try:
+                        verdict = self.review(
+                            groups, execution, submission, preflight,
+                            observation=observation, gate_result=gate_verdict,
+                        )
+                    except RolloutLimit as error:
+                        trace_event(self.trace, "checkpoint_discarded", {"submission": submission, "tick": self.ticks,
+                                    "reason": str(error)})
+                        raise
+                    report["checkpoint"] = {**verdict, "deterministic_gate": gate_verdict}
+                    if verdict["decision"] != "CONTINUE":
+                        report["pending_discarded"] = True
+                        break
+                    continue
+                trace_event(self.trace, "checkpoint", {
+                    "request": submission, "submission": submission, "tick": self.ticks,
+                    "calls": [], **gate_verdict,
+                })
+                report["checkpoint"] = gate_verdict
+                report["pending_discarded"] = True
+                report["pending_discard_reason"] = "deterministic_gate_failed"
                 break
             try:
                 verdict = self.review(groups, execution, submission, preflight)
@@ -1128,6 +1176,8 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
             "repeated_environment_reads_at_same_tick": episode.repeated_read_calls,
             "geometry_cache_hits": episode.geometry_cache_hits,
             "policy_calls_per_executed_group": policy.usage["api_calls"] / episode.actions if episode.actions else None,
+            "deterministic_checkpoints_passed": episode.deterministic_checkpoints_passed,
+            "deterministic_checkpoints_failed": episode.deterministic_checkpoints_failed,
         },
         candidate_success=(outcome["status"] == "finished" and feedback.success is True
                            and ticks > 0 and recording.get("complete") is True),

@@ -30,7 +30,10 @@ Batch independent read queries on one observation. One enabled memory update abo
 accompany them. Wait for results before dependent queries. Submit a motion, submit_trajectory, a skill
 revision or end_attempt alone. In a trajectory group use at most one command per arm and respect
 single-action restrictions. Use two groups only if both can be specified now. Give the first an observable
-expectation for the automatic review. If a later action needs a new measurement or candidate ID, submit one group.
+expectation for the automatic review, or attach a fail-closed deterministic gate (for routine transitions
+such as pick -> place, gripper close -> peer release, or pose -> gripper) to continue without an extra
+checkpoint call when all checked measurements confirm. If a later action needs a new measurement or
+candidate ID, submit one group.
 
 A candidate_id is valid at its observation tick. After motion, refresh a particular grasp using its
 grasp_key when supported and use the new candidate_id. Reuse measurements on an unchanged tick.
@@ -196,6 +199,21 @@ def operating_notes(context, tools):
     if not fresh_lift and "propose_placement" in by_name:
         notes.append("For a delivery with a constrained landing, screen the destination before choosing "
                      "a grip. Leave room for the holding hand at entry, release and withdrawal.")
+    traj = by_name.get("submit_trajectory")
+    traj_group_props = (
+        traj.schema.get("properties", {})
+        .get("groups", {})
+        .get("items", {})
+        .get("properties", {})
+        if traj and isinstance(traj.schema, dict) else {}
+    )
+    if "gate" in traj_group_props and move and (kinds & {"pick", "place", "pose", "gripper", "disengage"}):
+        notes.append("For routine two-group transitions whose second group needs no fresh candidate_id "
+                     "(such as pick -> place with placement_id/object_pose, gripper close -> peer release, "
+                     "or pose -> gripper), attach a fail-closed gate on groups[0] (require_arrived, "
+                     "require_holding/require_holding_arm, require_two_jaw_contact, require_independent_lift, "
+                     "require_supported, max_position_error_m, max_orientation_error_deg) to skip the routine "
+                     "checkpoint call; set on_fail='checkpoint' only if visual review is needed when the gate fails.")
     move_props = move.schema.get("properties", {}) if move and isinstance(move.schema, dict) else {}
     shared_lift = (
         isinstance(context.get("observation_spec", {}).get("shared_motion_joints"), dict)

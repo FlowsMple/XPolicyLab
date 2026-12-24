@@ -1,4 +1,6 @@
 """Model-facing action groups, derived from the active environment's action schema."""
+import math
+
 from jsonschema import Draft202012Validator
 
 from ..contracts import RejectedAction, Tool
@@ -13,6 +15,687 @@ CHECKPOINT = Tool("checkpoint_decision", "Review the intermediate observation an
                                          "or image name, for example /execution/arrived or /image_names/0."}},
     "required": ["decision", "reason"], "additionalProperties": False,
 })
+
+GATE_SCHEMA = {
+    "type": "object",
+    "description": (
+        "Optional fail-closed server-side deterministic gate on the first of two groups. "
+        "When all enabled predicates are confirmed by the execution receipt, physical_progress, "
+        "and live observation, the second group proceeds without an LLM checkpoint call."
+    ),
+    "properties": {
+        "require_arrived": {
+            "type": "boolean",
+            "default": True,
+            "description": "Require confirmed arrival for the first group (default true).",
+        },
+        "require_holding": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Object label that must have confirmed holding/grasp contact.",
+        },
+        "require_holding_arm": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Optional arm name qualifying require_holding, require_two_jaw_contact, or require_independent_lift.",
+        },
+        "require_two_jaw_contact": {
+            "type": "boolean",
+            "description": "Require confirmed two-finger or opposed grasp contact.",
+        },
+        "require_independent_lift": {
+            "type": "boolean",
+            "description": "Require confirmed independent lift.",
+        },
+        "require_supported": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Object label that must have confirmed external support.",
+        },
+        "max_position_error_m": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Maximum allowed measured position_error_m.",
+        },
+        "max_orientation_error_deg": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Maximum allowed measured orientation_error_deg.",
+        },
+        "on_fail": {
+            "type": "string",
+            "enum": ["replan", "checkpoint"],
+            "default": "replan",
+            "description": "Action when any gate predicate fails: discard pending group ('replan', default) "
+                           "or fall back to LLM checkpoint review ('checkpoint').",
+        },
+    },
+    "additionalProperties": False,
+}
+
+_GATE_VALIDATOR = Draft202012Validator(GATE_SCHEMA)
+_CONFIRMED_SUPPORT_STATUSES = frozenset({"confirmed_after_release", "bearing_contact"})
+_UNSUPPORTED_STATUSES = frozenset({"absent", "disturbed"})
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _nonempty_str(value):
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _finite_nonneg(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _distinct_names(value):
+    if isinstance(value, (list, tuple)) and all(isinstance(item, str) and item.strip() for item in value):
+        return sorted(set(value))
+    return None
+
+
+def _obs_state(observation):
+    if hasattr(observation, "state") and isinstance(observation.state, dict):
+        return observation.state
+    return _mapping(observation)
+
+
+def _has_active_gate_predicate(gate):
+    return (
+        gate.get("require_arrived", True) is True
+        or bool(_nonempty_str(gate.get("require_holding")))
+        or bool(_nonempty_str(gate.get("require_holding_arm")))
+        or gate.get("require_two_jaw_contact") is True
+        or gate.get("require_independent_lift") is True
+        or bool(_nonempty_str(gate.get("require_supported")))
+        or "max_position_error_m" in gate
+        or "max_orientation_error_deg" in gate
+    )
+
+
+def _receipt_two_jaw_state(report):
+    """Return True if confirmed, False if explicitly contradicted, None if unmeasured."""
+    if not isinstance(report, dict):
+        return None
+    if report.get("released") is True or report.get("detached") is True:
+        return False
+    for key in ("loaded_fingers", "contact_fingers", "remaining_finger_contacts"):
+        if key in report:
+            names = _distinct_names(report[key])
+            if names is not None:
+                return len(names) >= 2
+            return False
+    guard = _mapping(report.get("carry_guard"))
+    if "loaded_fingers" in guard:
+        names = _distinct_names(guard["loaded_fingers"])
+        if names is not None:
+            return len(names) >= 2
+        return False
+    if report.get("opposed_load_confirmed") is True:
+        return True
+    if report.get("opposed_load_confirmed") is False:
+        return False
+    if (report.get("grasp_confirmed") is True
+            or report.get("handover_receiver_grip_confirmed") is True
+            or report.get("handover_receiver_group_grip_confirmed") is True):
+        return True
+    return None
+
+
+def _check_arrived(exec_map, prog_map):
+    if exec_map.get("arrived") is False:
+        return False, "execution reported arrived=False"
+    arms = exec_map.get("arms")
+    if isinstance(arms, dict):
+        for arm_name, sub in arms.items():
+            if isinstance(sub, dict) and sub.get("arrived") is False:
+                return False, f"arm {arm_name!r} reported arrived=False"
+    stages = exec_map.get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if isinstance(stage, dict) and _mapping(stage.get("result")).get("arrived") is False:
+                return False, f"stage {stage.get('stage')!r} reported arrived=False"
+    if exec_map.get("arrived") is True:
+        return True, None
+    if isinstance(arms, dict) and arms and all(isinstance(sub, dict) and sub.get("arrived") is True for sub in arms.values()):
+        return True, None
+    if isinstance(stages, list) and stages:
+        stage_arrivals = [
+            _mapping(stage.get("result")).get("arrived")
+            for stage in stages
+            if isinstance(stage, dict) and "arrived" in _mapping(stage.get("result"))
+        ]
+        if stage_arrivals and all(flag is True for flag in stage_arrivals):
+            return True, None
+    last_group = _mapping(prog_map.get("last_group"))
+    if last_group.get("status") not in ("rejected", "interrupted"):
+        lg_arms = last_group.get("arms")
+        if (isinstance(lg_arms, dict) and lg_arms
+                and all(isinstance(entry, dict) and entry.get("arrived") is True for entry in lg_arms.values())):
+            return True, None
+    return False, "missing confirmed arrival evidence"
+
+
+def _obs_held_map(obs_map):
+    summary = _mapping(obs_map.get("active_contacts_summary"))
+    if isinstance(summary.get("held"), dict):
+        return summary["held"], True
+    if isinstance(obs_map.get("held"), dict):
+        return obs_map["held"], True
+    return {}, False
+
+
+def _arm_matches(observed_arm, arm_filter):
+    if arm_filter is None:
+        return True
+    return observed_arm == arm_filter
+
+
+def _label_matches(observed_label, label_filter):
+    if label_filter is None:
+        return True
+    return observed_label == label_filter
+
+
+def _check_holding(label, arm_filter, exec_map, prog_map, obs_map):
+    contradicted_arms = set()
+    contradicted_all = False
+
+    def mark_contradicted(arm_name):
+        nonlocal contradicted_all
+        if arm_name:
+            contradicted_arms.add(arm_name)
+        else:
+            contradicted_all = True
+
+    exec_arm = _nonempty_str(exec_map.get("arm"))
+    if (exec_map.get("released") is True or exec_map.get("detached") is True) and (
+        label is None or exec_map.get("label") in (None, label)
+    ):
+        mark_contradicted(exec_arm)
+
+    obs_held, has_obs_held = _obs_held_map(obs_map)
+    if has_obs_held:
+        if arm_filter is not None and label is not None:
+            if obs_held.get(arm_filter) != label:
+                return False, f"observation held does not confirm {arm_filter!r} holding {label!r}"
+        elif arm_filter is not None:
+            if not _nonempty_str(obs_held.get(arm_filter)):
+                return False, f"observation held does not confirm arm {arm_filter!r} holding an object"
+        elif label is not None:
+            if label not in obs_held.values():
+                return False, f"observation held does not confirm holding {label!r}"
+
+    if _label_matches(exec_map.get("label"), label) and _receipt_two_jaw_state(exec_map) is False:
+        mark_contradicted(exec_arm)
+    cc = _mapping(exec_map.get("contact_close"))
+    cc_arm = _nonempty_str(cc.get("arm"))
+    if cc and _label_matches(cc.get("label"), label) and _receipt_two_jaw_state(cc) is False:
+        mark_contradicted(cc_arm)
+    exec_arms = _mapping(exec_map.get("arms"))
+    for arm_name, sub in exec_arms.items():
+        if not isinstance(sub, dict):
+            continue
+        sub_label = sub.get("label") or exec_map.get("label")
+        if _label_matches(sub_label, label) and _receipt_two_jaw_state(sub) is False:
+            mark_contradicted(arm_name)
+
+    objects = _mapping(prog_map.get("objects"))
+
+    def prog_contradicts_pair(obj_label, arm_name):
+        if not obj_label or not arm_name:
+            return False
+        grip = _mapping(_mapping(_mapping(objects.get(obj_label)).get("arms")).get(arm_name))
+        tfc = _mapping(grip.get("two_finger_contact")).get("status")
+        lift = _mapping(grip.get("independent_lift")).get("status")
+        return tfc == "absent" and lift != "confirmed"
+
+    if label is not None:
+        for arm_name in _mapping(_mapping(objects.get(label)).get("arms")):
+            if prog_contradicts_pair(label, arm_name):
+                contradicted_arms.add(arm_name)
+
+    if contradicted_all:
+        return False, "execution receipt contradicts confirmed hold"
+    if arm_filter is not None and arm_filter in contradicted_arms:
+        return False, f"arm {arm_filter!r} hold contradicted by receipt or physical_progress"
+
+    target_objects = (
+        [(label, _mapping(objects.get(label)))]
+        if label is not None
+        else [(name, _mapping(obj)) for name, obj in objects.items()]
+    )
+
+    # Positive confirmations (excluding any contradicted arm or absent (object, arm) pair).
+    for obj_name, obj in target_objects:
+        arms = _mapping(obj.get("arms"))
+        target_arms = (
+            [(arm_filter, _mapping(arms.get(arm_filter)))]
+            if arm_filter is not None
+            else [(a, _mapping(g)) for a, g in arms.items()]
+        )
+        for arm_name, grip in target_arms:
+            if arm_name in contradicted_arms or prog_contradicts_pair(obj_name, arm_name):
+                continue
+            tfc_status = _mapping(grip.get("two_finger_contact")).get("status")
+            lift_status = _mapping(grip.get("independent_lift")).get("status")
+            if tfc_status == "confirmed" or (lift_status == "confirmed" and tfc_status != "absent"):
+                return True, None
+
+    if (_label_matches(exec_map.get("label"), label)
+            and _arm_matches(exec_arm, arm_filter)
+            and exec_arm not in contradicted_arms
+            and not prog_contradicts_pair(label or _nonempty_str(exec_map.get("label")), exec_arm)):
+        if _receipt_two_jaw_state(exec_map) is True or exec_map.get("independent_lift_confirmed") is True:
+            return True, None
+    if (cc and _label_matches(cc.get("label"), label)
+            and _arm_matches(cc_arm, arm_filter)
+            and cc_arm not in contradicted_arms
+            and not prog_contradicts_pair(label or _nonempty_str(cc.get("label")), cc_arm)):
+        if _receipt_two_jaw_state(cc) is True:
+            return True, None
+    for arm_name, sub in exec_arms.items():
+        if not isinstance(sub, dict) or not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms:
+            continue
+        sub_label = sub.get("label") or exec_map.get("label")
+        if _label_matches(sub_label, label) and not prog_contradicts_pair(label or _nonempty_str(sub_label), arm_name):
+            if _receipt_two_jaw_state(sub) is True or sub.get("independent_lift_confirmed") is True:
+                return True, None
+    tls = _mapping(exec_map.get("transfer_load_sample"))
+    if _label_matches(exec_map.get("label"), label) and isinstance(tls.get("arms"), dict):
+        for arm_name, flist in tls["arms"].items():
+            if (not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms
+                    or prog_contradicts_pair(label or _nonempty_str(exec_map.get("label")), arm_name)):
+                continue
+            names = _distinct_names(flist)
+            if names is not None and len(names) >= 2:
+                return True, None
+    if has_obs_held:
+        for arm_name, held_label in obs_held.items():
+            if (arm_name in contradicted_arms or not _arm_matches(arm_name, arm_filter)
+                    or prog_contradicts_pair(_nonempty_str(held_label), arm_name)):
+                continue
+            if (label is not None and held_label == label) or (label is None and _nonempty_str(held_label)):
+                return True, None
+
+    target_desc = f"{label!r}" if label is not None else "any object"
+    arm_desc = f" on arm {arm_filter!r}" if arm_filter is not None else ""
+    return False, f"missing confirmed hold evidence for {target_desc}{arm_desc}"
+
+
+def _check_two_jaw_contact(label_filter, arm_filter, exec_map, prog_map):
+    contradicted_arms = set()
+    contradicted_all = False
+
+    def mark_contradicted(arm_name):
+        nonlocal contradicted_all
+        if arm_name:
+            contradicted_arms.add(arm_name)
+        else:
+            contradicted_all = True
+
+    exec_arm = _nonempty_str(exec_map.get("arm"))
+    if _label_matches(exec_map.get("label"), label_filter) and _receipt_two_jaw_state(exec_map) is False:
+        mark_contradicted(exec_arm)
+    cc = _mapping(exec_map.get("contact_close"))
+    cc_arm = _nonempty_str(cc.get("arm"))
+    if cc and _label_matches(cc.get("label"), label_filter) and _receipt_two_jaw_state(cc) is False:
+        mark_contradicted(cc_arm)
+    exec_arms = _mapping(exec_map.get("arms"))
+    for arm_name, sub in exec_arms.items():
+        if not isinstance(sub, dict):
+            continue
+        sub_label = sub.get("label") or exec_map.get("label")
+        if _label_matches(sub_label, label_filter) and _receipt_two_jaw_state(sub) is False:
+            mark_contradicted(arm_name)
+
+    objects = _mapping(prog_map.get("objects"))
+
+    def prog_absent_pair(obj_label, arm_name):
+        if not obj_label or not arm_name:
+            return False
+        grip = _mapping(_mapping(_mapping(objects.get(obj_label)).get("arms")).get(arm_name))
+        return _mapping(grip.get("two_finger_contact")).get("status") == "absent"
+
+    if label_filter is not None:
+        for arm_name in _mapping(_mapping(objects.get(label_filter)).get("arms")):
+            if prog_absent_pair(label_filter, arm_name):
+                contradicted_arms.add(arm_name)
+
+    if contradicted_all:
+        return False, "execution receipt indicates two-jaw contact missing"
+    if arm_filter is not None and arm_filter in contradicted_arms:
+        return False, f"arm {arm_filter!r} two-jaw contact missing or absent"
+
+    if (_label_matches(exec_map.get("label"), label_filter)
+            and _arm_matches(exec_arm, arm_filter)
+            and exec_arm not in contradicted_arms
+            and not prog_absent_pair(label_filter or _nonempty_str(exec_map.get("label")), exec_arm)
+            and _receipt_two_jaw_state(exec_map) is True):
+        return True, None
+    if (cc and _label_matches(cc.get("label"), label_filter)
+            and _arm_matches(cc_arm, arm_filter)
+            and cc_arm not in contradicted_arms
+            and not prog_absent_pair(label_filter or _nonempty_str(cc.get("label")), cc_arm)
+            and _receipt_two_jaw_state(cc) is True):
+        return True, None
+    for arm_name, sub in exec_arms.items():
+        if not isinstance(sub, dict) or not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms:
+            continue
+        sub_label = sub.get("label") or exec_map.get("label")
+        if (_label_matches(sub_label, label_filter)
+                and not prog_absent_pair(label_filter or _nonempty_str(sub_label), arm_name)
+                and _receipt_two_jaw_state(sub) is True):
+            return True, None
+    tls = _mapping(exec_map.get("transfer_load_sample"))
+    if _label_matches(exec_map.get("label"), label_filter) and isinstance(tls.get("arms"), dict):
+        for arm_name, flist in tls["arms"].items():
+            if (not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms
+                    or prog_absent_pair(label_filter or _nonempty_str(exec_map.get("label")), arm_name)):
+                continue
+            names = _distinct_names(flist)
+            if names is not None and len(names) >= 2:
+                return True, None
+    target_objects = (
+        [(label_filter, _mapping(objects.get(label_filter)))]
+        if label_filter is not None
+        else [(name, _mapping(obj)) for name, obj in objects.items()]
+    )
+    for _, obj in target_objects:
+        arms = _mapping(obj.get("arms"))
+        target_arms = (
+            [(arm_filter, _mapping(arms.get(arm_filter)))]
+            if arm_filter is not None
+            else [(a, _mapping(g)) for a, g in arms.items()]
+        )
+        for arm_name, grip in target_arms:
+            if arm_name in contradicted_arms:
+                continue
+            if _mapping(grip.get("two_finger_contact")).get("status") == "confirmed":
+                return True, None
+    return False, "missing confirmed two-jaw contact evidence"
+
+
+def _check_independent_lift(label_filter, arm_filter, exec_map, prog_map):
+    contradicted_arms = set()
+    contradicted_all = False
+
+    def mark_contradicted(arm_name):
+        nonlocal contradicted_all
+        if arm_name:
+            contradicted_arms.add(arm_name)
+        else:
+            contradicted_all = True
+
+    exec_arm = _nonempty_str(exec_map.get("arm"))
+    if (exec_map.get("independent_lift_confirmed") is False
+            and (label_filter is None or exec_map.get("label") in (None, label_filter))):
+        mark_contradicted(exec_arm)
+    if (exec_map.get("released") is True or exec_map.get("detached") is True) and (
+        label_filter is None or exec_map.get("label") in (None, label_filter)
+    ):
+        mark_contradicted(exec_arm)
+    exec_arms = _mapping(exec_map.get("arms"))
+    for arm_name, sub in exec_arms.items():
+        if not isinstance(sub, dict):
+            continue
+        sub_label = sub.get("label") or exec_map.get("label")
+        if _label_matches(sub_label, label_filter) and (
+            sub.get("independent_lift_confirmed") is False
+            or sub.get("released") is True
+            or sub.get("detached") is True
+        ):
+            mark_contradicted(arm_name)
+
+    objects = _mapping(prog_map.get("objects"))
+
+    def prog_absent_pair(obj_label, arm_name):
+        if not obj_label or not arm_name:
+            return False
+        grip = _mapping(_mapping(_mapping(objects.get(obj_label)).get("arms")).get(arm_name))
+        return _mapping(grip.get("independent_lift")).get("status") == "absent"
+
+    if label_filter is not None:
+        for arm_name in _mapping(_mapping(objects.get(label_filter)).get("arms")):
+            if prog_absent_pair(label_filter, arm_name):
+                contradicted_arms.add(arm_name)
+
+    if contradicted_all:
+        return False, "execution reported independent_lift not confirmed"
+    if arm_filter is not None and arm_filter in contradicted_arms:
+        return False, f"arm {arm_filter!r} independent_lift absent or contradicted"
+
+    if (_label_matches(exec_map.get("label"), label_filter)
+            and _arm_matches(exec_arm, arm_filter)
+            and exec_arm not in contradicted_arms
+            and not prog_absent_pair(label_filter or _nonempty_str(exec_map.get("label")), exec_arm)
+            and exec_map.get("independent_lift_confirmed") is True):
+        return True, None
+    for arm_name, sub in exec_arms.items():
+        if not isinstance(sub, dict) or not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms:
+            continue
+        sub_label = sub.get("label") or exec_map.get("label")
+        if (_label_matches(sub_label, label_filter)
+                and not prog_absent_pair(label_filter or _nonempty_str(sub_label), arm_name)
+                and sub.get("independent_lift_confirmed") is True):
+            return True, None
+    target_objects = (
+        [(label_filter, _mapping(objects.get(label_filter)))]
+        if label_filter is not None
+        else [(name, _mapping(obj)) for name, obj in objects.items()]
+    )
+    for _, obj in target_objects:
+        arms = _mapping(obj.get("arms"))
+        target_arms = (
+            [(arm_filter, _mapping(arms.get(arm_filter)))]
+            if arm_filter is not None
+            else [(a, _mapping(g)) for a, g in arms.items()]
+        )
+        for arm_name, grip in target_arms:
+            if arm_name in contradicted_arms:
+                continue
+            if _mapping(grip.get("independent_lift")).get("status") == "confirmed":
+                return True, None
+    return False, "missing confirmed independent lift evidence"
+
+
+def _check_supported(label, exec_map, prog_map, obs_map):
+    pg = _mapping(exec_map.get("placement_guard"))
+    if pg.get("stable") is False:
+        for anomaly in pg.get("anomalies") or ():
+            if isinstance(anomaly, dict) and anomaly.get("label") == label:
+                return False, f"placement_guard anomaly for {label!r}: {anomaly.get('reason')}"
+    if exec_map.get("label") == label:
+        if exec_map.get("supporting_actors") == [] or exec_map.get("contact_after_retreat") == []:
+            return False, f"execution reported no supporting contacts for {label!r}"
+        if exec_map.get("independent_lift_confirmed") is True:
+            return False, f"execution reported independent lift (unsupported) for {label!r}"
+
+    obj_prog = _mapping(_mapping(prog_map.get("objects")).get(label))
+    support_status = _mapping(obj_prog.get("support")).get("status")
+    if support_status in _UNSUPPORTED_STATUSES:
+        return False, f"physical_progress reports support={support_status} for {label!r}"
+    if support_status in _CONFIRMED_SUPPORT_STATUSES:
+        return True, None
+
+    if exec_map.get("label") == label:
+        for field in ("contact_after_retreat", "supporting_actors"):
+            if _distinct_names(exec_map.get(field)):
+                return True, None
+        if exec_map.get("released") is True:
+            reference = _mapping(exec_map.get("placement_reference"))
+            if _distinct_names(reference.get("support_actors", exec_map.get("contact_before_release"))):
+                return True, None
+        if exec_map.get("detached") is True and _distinct_names(exec_map.get("support_contacts")):
+            return True, None
+
+    if _mapping(_mapping(obs_map.get("objects")).get(label)).get("supported") is True:
+        return True, None
+    supported_list = obs_map.get("supported_objects")
+    if isinstance(supported_list, (list, tuple)) and label in supported_list:
+        return True, None
+    return False, f"missing confirmed external support evidence for {label!r}"
+
+
+def _extract_error_values(exec_map, field):
+    if field in exec_map:
+        value = exec_map[field]
+        if _finite_nonneg(value):
+            return [float(value)], None
+        return None, f"invalid {field}: {value!r}"
+    arms = exec_map.get("arms")
+    if isinstance(arms, dict) and arms:
+        values = []
+        for arm_name, sub in arms.items():
+            if not isinstance(sub, dict) or field not in sub:
+                return None, f"missing {field} for arm {arm_name!r}"
+            value = sub[field]
+            if not _finite_nonneg(value):
+                return None, f"invalid {field} for arm {arm_name!r}: {value!r}"
+            values.append(float(value))
+        return values, None
+    stages = exec_map.get("stages")
+    if isinstance(stages, list):
+        for stage in reversed(stages):
+            if not isinstance(stage, dict):
+                continue
+            result = _mapping(stage.get("result"))
+            if field in result:
+                value = result[field]
+                if _finite_nonneg(value):
+                    return [float(value)], None
+                return None, f"invalid {field} in stage {stage.get('stage')!r}: {value!r}"
+    return None, f"missing measured {field}"
+
+
+def evaluate_deterministic_gate(gate, execution, progress, observation) -> dict:
+    """Evaluate a deterministic group gate fail-closed against execution, progress, and observation."""
+    if not isinstance(gate, dict):
+        return {
+            "passed": False,
+            "decision": "REPLAN",
+            "mode": "deterministic_gate",
+            "checked": [],
+            "failures": ["invalid_gate: gate must be an object"],
+            "reason": "Deterministic gate failed: gate must be an object.",
+        }
+    exec_map = _mapping(execution)
+    prog_map = _mapping(progress)
+    obs_map = _obs_state(observation)
+    checked = []
+    failures = []
+
+    rejected = _nonempty_str(exec_map.get("rejected"))
+    if rejected:
+        failures.append(f"execution_rejected: {rejected}")
+    interrupted = _nonempty_str(exec_map.get("interrupted"))
+    if interrupted:
+        failures.append(f"execution_interrupted: {interrupted}")
+
+    if "require_arrived" in gate and type(gate["require_arrived"]) is not bool:
+        checked.append("require_arrived")
+        failures.append("require_arrived: must be boolean")
+    elif gate.get("require_arrived", True) is True:
+        checked.append("require_arrived")
+        ok, detail = _check_arrived(exec_map, prog_map)
+        if not ok:
+            failures.append(f"require_arrived: {detail}")
+
+    has_holding = "require_holding" in gate
+    has_holding_arm = "require_holding_arm" in gate
+    holding_label = _nonempty_str(gate.get("require_holding")) if has_holding else None
+    holding_arm = _nonempty_str(gate.get("require_holding_arm")) if has_holding_arm else None
+    if has_holding_arm and holding_arm is None:
+        checked.append("require_holding_arm")
+        failures.append("require_holding_arm: must be a nonempty string")
+    if has_holding:
+        checked.append("require_holding")
+        if has_holding_arm and holding_arm is not None:
+            checked.append("require_holding_arm")
+        if holding_label is None:
+            failures.append("require_holding: must be a nonempty object label")
+        elif not has_holding_arm or holding_arm is not None:
+            ok, detail = _check_holding(holding_label, holding_arm, exec_map, prog_map, obs_map)
+            if not ok:
+                failures.append(f"require_holding: {detail}")
+    elif has_holding_arm and holding_arm is not None:
+        checked.append("require_holding_arm")
+        if gate.get("require_two_jaw_contact") is not True and gate.get("require_independent_lift") is not True:
+            ok, detail = _check_holding(None, holding_arm, exec_map, prog_map, obs_map)
+            if not ok:
+                failures.append(f"require_holding_arm: {detail}")
+
+    if "require_two_jaw_contact" in gate and type(gate["require_two_jaw_contact"]) is not bool:
+        checked.append("require_two_jaw_contact")
+        failures.append("require_two_jaw_contact: must be boolean")
+    elif gate.get("require_two_jaw_contact") is True:
+        checked.append("require_two_jaw_contact")
+        if not has_holding_arm or holding_arm is not None:
+            ok, detail = _check_two_jaw_contact(holding_label, holding_arm, exec_map, prog_map)
+            if not ok:
+                failures.append(f"require_two_jaw_contact: {detail}")
+
+    if "require_independent_lift" in gate and type(gate["require_independent_lift"]) is not bool:
+        checked.append("require_independent_lift")
+        failures.append("require_independent_lift: must be boolean")
+    elif gate.get("require_independent_lift") is True:
+        checked.append("require_independent_lift")
+        if not has_holding_arm or holding_arm is not None:
+            ok, detail = _check_independent_lift(holding_label, holding_arm, exec_map, prog_map)
+            if not ok:
+                failures.append(f"require_independent_lift: {detail}")
+
+    if "require_supported" in gate:
+        checked.append("require_supported")
+        support_label = _nonempty_str(gate.get("require_supported"))
+        if support_label is None:
+            failures.append("require_supported: must be a nonempty object label")
+        else:
+            ok, detail = _check_supported(support_label, exec_map, prog_map, obs_map)
+            if not ok:
+                failures.append(f"require_supported: {detail}")
+
+    for pred_name, field_name in (
+        ("max_position_error_m", "position_error_m"),
+        ("max_orientation_error_deg", "orientation_error_deg"),
+    ):
+        if pred_name in gate:
+            checked.append(pred_name)
+            limit = gate[pred_name]
+            if not _finite_nonneg(limit):
+                failures.append(f"{pred_name}: limit must be a finite non-negative number")
+            else:
+                values, err = _extract_error_values(exec_map, field_name)
+                if err is not None:
+                    failures.append(f"{pred_name}: {err}")
+                else:
+                    worst = max(values)
+                    if worst > float(limit):
+                        failures.append(f"{pred_name}: measured {worst:.6g} exceeds limit {float(limit):.6g}")
+
+    if not checked:
+        failures.append("no_predicates_checked: gate must specify at least one active predicate")
+
+    passed = not failures
+    decision = "CONTINUE" if passed else "REPLAN"
+    reason = (
+        f"Deterministic gate passed ({', '.join(checked)})."
+        if passed
+        else "Deterministic gate failed: " + "; ".join(failures)
+    )
+    return {
+        "passed": passed,
+        "decision": decision,
+        "mode": "deterministic_gate",
+        "checked": checked,
+        "failures": failures,
+        "reason": reason[:500],
+    }
 
 
 def checkpoint_verdict(args, context):
@@ -59,25 +742,45 @@ def trajectory_tool(spec, memory):
             commands["description"] += " A single-action operation must occupy its own group."
     group = {"type": "object", "properties": {"actions": commands,
              "checkpoint": {"type": "boolean", "description": "Legacy field. Review occurs automatically between groups."},
-             "expectation": {"type": "string", "maxLength": 500}}, "required": ["actions"],
+             "expectation": {"type": "string", "maxLength": 500},
+             "gate": GATE_SCHEMA}, "required": ["actions"],
              "additionalProperties": False}
     fields = {"groups": {"type": "array", "items": group, "minItems": 1, "maxItems": 2}}
     if memory:
         fields["memory"] = {"type": "string", "maxLength": 4000,
                             "description": "Replace the episode note using the pre-action observation."}
     return Tool("submit_trajectory", "Submit alone. Plan one or two groups from this observation. For two, "
-                "provide a visible expectation on the first group only. An automatic review must "
-                "approve the fixed second group. A single group may include an expectation to review in the "
-                "next observation. Use a single group when later targets need new measurements.",
+                "provide a visible expectation or a deterministic gate on the first group only. An automatic "
+                "review or fail-closed deterministic gate must approve the fixed second group. A single group "
+                "may include an expectation to review in the next observation. Use a single group when later "
+                "targets need new measurements.",
                 {"type": "object", "properties": fields, "required": ["groups"], "additionalProperties": False})
 
 
 def validate_groups(groups, simultaneous_key, solo_action_schemas=()):
     solo = Draft202012Validator({"anyOf": list(solo_action_schemas)}) if solo_action_schemas else None
     for index, group in enumerate(groups):
-        needs_review = len(groups) == 2 and index == 0
-        if len(groups) == 2 and bool(group.get("expectation", "").strip()) != needs_review:
-            raise RejectedAction("Provide a nonempty observable expectation on the first of two groups only.")
+        has_gate = "gate" in group
+        if has_gate:
+            if len(groups) != 2 or index != 0:
+                raise RejectedAction("Provide gate on the first of two groups only.")
+            gate = group["gate"]
+            if not isinstance(gate, dict) or not _GATE_VALIDATOR.is_valid(gate):
+                raise RejectedAction("Invalid deterministic gate specification.")
+            for field in ("require_holding", "require_holding_arm", "require_supported"):
+                if field in gate and _nonempty_str(gate[field]) is None:
+                    raise RejectedAction(f"Gate field {field} must be a nonempty string.")
+            for field in ("max_position_error_m", "max_orientation_error_deg"):
+                if field in gate and not _finite_nonneg(gate[field]):
+                    raise RejectedAction(f"Gate field {field} must be a finite non-negative number.")
+            if not _has_active_gate_predicate(gate):
+                raise RejectedAction("Deterministic gate must enable at least one check.")
+        has_expectation = bool(group.get("expectation", "").strip())
+        if len(groups) == 2:
+            if index == 0 and not has_expectation and not has_gate:
+                raise RejectedAction("Provide a nonempty observable expectation on the first of two groups only.")
+            if index == 1 and has_expectation:
+                raise RejectedAction("Provide a nonempty observable expectation on the first of two groups only.")
         if len(group["actions"]) > 1:
             ids = [action.get(simultaneous_key) for action in group["actions"]]
             if None in ids or ids[0] == ids[1]:
