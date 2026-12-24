@@ -541,8 +541,12 @@ class PhysicalProgress:
                 entry["zero_progress"] = abs(after - before) < 0.015
             if _number(target):
                 entry["last_target"] = target
-            if type(report.get("at_joint_limit")) is bool:
-                entry["at_joint_limit"] = report["at_joint_limit"]
+            at_limit = report.get("at_joint_limit")
+            if type(at_limit) is bool or _name(at_limit):
+                entry["at_joint_limit"] = at_limit
+            for flag_k in ("opposite_direction_detected", "contact_lost_during_arc"):
+                if report.get(flag_k) is True:
+                    entry[flag_k] = True
             for lim_k in ("joint_lower", "joint_upper"):
                 if _number(report.get(lim_k)):
                     entry[lim_k] = report[lim_k]

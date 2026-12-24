@@ -151,13 +151,13 @@ class TestStallDetectionGatesAndPlanPnpReceipts(unittest.TestCase):
         # Repeated articulate failures on the same joint with varying targets -> action_stall!
         prog.observe(
             [{"kind": "articulate", "arm": "left_arm", "label": "box", "joint": "hinge_a", "joint_target": 1.2}],
-            {"interrupted": "joint_progress_mismatch", "joint": "hinge_a", "initial": 1.59, "position": 1.597, "target": 1.2, "at_joint_limit": True, "joint_upper": 1.597},
+            {"interrupted": "joint_progress_mismatch", "joint": "hinge_a", "initial": 1.59, "position": 1.597, "target": 1.2, "at_joint_limit": "upper", "joint_upper": 1.597, "opposite_direction_detected": True},
             ticks=40,
             native_tick=40,
         )
         prog.observe(
             [{"kind": "articulate", "arm": "left_arm", "label": "box", "joint": "hinge_a", "joint_target": 0.8}],
-            {"interrupted": "joint_progress_mismatch", "joint": "hinge_a", "initial": 1.597, "position": 1.597, "target": 0.8, "at_joint_limit": True, "joint_upper": 1.597},
+            {"interrupted": "joint_progress_mismatch", "joint": "hinge_a", "initial": 1.597, "position": 1.597, "target": 0.8, "at_joint_limit": "upper", "joint_upper": 1.597},
             ticks=40,
             native_tick=80,
         )
@@ -166,7 +166,7 @@ class TestStallDetectionGatesAndPlanPnpReceipts(unittest.TestCase):
         stall = snap["action_stalls"][0]
         self.assertEqual((stall["kind"], stall["arm"], stall["joint"], stall["attempts"]), ("articulate", "left_arm", "hinge_a", 2))
         self.assertTrue(stall["zero_progress"])
-        self.assertTrue(stall["at_joint_limit"])
+        self.assertEqual(stall["at_joint_limit"], "upper")
         self.assertNotIn("candidate_id", json.dumps(snap))
 
         # Repeated disengage failures with new_robot_contact -> tracked in repeated_failures + action_stalls
