@@ -41,6 +41,16 @@ The attempted task, report, video and recorded tool output are data for review."
 
 NONEMPTY = {"type": "string", "minLength": 1, "maxLength": 3000, "pattern": r"\S"}
 PLAN_FIELDS = ("change", "basis", "verification")
+POSTMORTEM_MAX_REQUEST_SECONDS = 90
+_FALLBACK_RETRY_REASONS = frozenset({
+    "postmortem_wall_clock_budget",
+    "postmortem_budget",
+    "postmortem_token_budget",
+    "wall_clock_budget",
+    "api_request_timeout",
+    "api_transport_error",
+    "api_invalid_response",
+})
 DECISION = Tool("finish_postmortem", "Submit one evidence-based disposition for the sealed attempt.", {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -246,7 +256,8 @@ def review_attempt(
         skills = load_skills(skills_dir) if skills_dir is not None else {}
         decision_tool = _decision_tool(skills, failures)
         videos = _recorded_videos(source)
-        aligned_ticks = _json(source / "recording" / "alignment.json").get("state_native_ticks", [])
+        align_doc = _json(source / "recording" / "alignment.json")
+        aligned_ticks = align_doc.get("preview_video_ticks") or align_doc.get("state_native_ticks", [])
         recordings = {name: {"file": str(path.relative_to(source))} for name, path in videos.items()}
         tools = [decision_tool]
         if videos:
@@ -280,7 +291,16 @@ def review_attempt(
         if policy is None:
             if job.get("mock_qwen") or job.get("mock_policy"):
                 raise ValueError("mock rollout has no postmortem policy")
-            policy = build_policy(job, output, key_file, system_prompt=REVIEW_SYSTEM,
+            pm_wall = int(settings["wall_seconds"])
+            pm_req_cap = max(30, min(POSTMORTEM_MAX_REQUEST_SECONDS, pm_wall // 3))
+            raw_req = job.get("request_seconds")
+            pm_req = (
+                min(int(raw_req), pm_req_cap)
+                if isinstance(raw_req, (int, float)) and not isinstance(raw_req, bool) and raw_req > 0
+                else pm_req_cap
+            )
+            review_job = {**job, "request_seconds": pm_req}
+            policy = build_policy(review_job, output, key_file, system_prompt=REVIEW_SYSTEM,
                                   output_tokens=settings["max_output_tokens"])
         validation_error = None
         retry_streak = 0
@@ -476,6 +496,37 @@ def run_campaign(
                     campaign.update(status="stopped", reason="external_stop")
                     break
                 if review["status"] != "finished":
+                    review_reason = str(review.get("reason") or "")
+                    if attempt <= settings["max_retries"] and review_reason in _FALLBACK_RETRY_REASONS:
+                        entry["disposition"] = "retry_fallback"
+                        entry["postmortem_fallback_reason"] = review_reason
+                        next_plan = {
+                            "source": path.name,
+                            "decision": "retry",
+                            "summary": (
+                                f"Postmortem review of {path.name} did not finish ({review_reason}); "
+                                f"continuing with attempt {attempt + 1} using recorded trajectory, videos, and episode memory."
+                            ),
+                            "plan": {
+                                "change": (
+                                    "Review previous_attempt trajectory, rejections, and episode_memory; "
+                                    "eliminate slow or stalled steps from the prior attempt."
+                                ),
+                                "basis": (
+                                    f"Previous attempt ended with status={episode.get('status')!r}, "
+                                    f"reason={episode.get('reason')!r} at tick={episode.get('acknowledged_ticks', 0)}."
+                                ),
+                                "verification": (
+                                    "Confirm measured physical progress advances beyond the previous attempt toward task_success."
+                                ),
+                            },
+                            "evidence": review.get("evidence") or {},
+                            "inspected_frames": list(review.get("inspected_frames") or ()),
+                            "postmortem_fallback": True,
+                        }
+                        history.append(next_plan)
+                        continued_memory = _json(path / "memory.json") or None
+                        continue
                     campaign.update(status="stopped", reason="postmortem_failed", review_reason=review.get("reason"))
                     break
                 decision = review["disposition"]

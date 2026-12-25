@@ -300,7 +300,8 @@ class Episode:
             align_path = rec_dir / "alignment.json"
             if align_path.is_file():
                 try:
-                    aligned_ticks = json.loads(align_path.read_text()).get("state_native_ticks", [])
+                    align_doc = json.loads(align_path.read_text())
+                    aligned_ticks = align_doc.get("preview_video_ticks") or align_doc.get("state_native_ticks", [])
                 except Exception:
                     aligned_ticks = []
             prev_vid_meta = prev.get("videos") if isinstance(prev.get("videos"), dict) else {}
@@ -1263,7 +1264,11 @@ class Episode:
             check_running(self.output, self.deadline)
             if self.ticks >= self.job["max_ticks"]:
                 raise RolloutLimit("environment_step_budget")
-            observation = self.observe()
+            defer_obs_images = (
+                callable(getattr(self.policy, "wants_observation_images", None))
+                and callable(getattr(self.env, "observe_images", None))
+            )
+            observation = self.observe(include_images=not defer_obs_images)
             context = {"task": self.spec.instruction, "observation_spec": self.spec.observation,
                        "observation": observation.state, "feedback": asdict(self.feedback),
                        "native_tick": self.ticks, "episode_memory": self.memory, "active_skill": skill_for_prompt(self.skill),
@@ -1302,7 +1307,16 @@ class Episode:
             if self.query_cache is not None:
                 context["planning_queries_at_current_tick"] = visible_plans(
                     self.plan_results, (*context["recent_decisions"], *context.get("query_results", ())))
-            calls = self.request(context, (*observation.images, *self.attachments), tools)
+            obs_images = observation.images
+            if defer_obs_images:
+                try:
+                    wants_images = bool(self.policy.wants_observation_images(context, tools))
+                except TypeError:
+                    wants_images = bool(self.policy.wants_observation_images(context))
+                if wants_images:
+                    with measure_seconds(self.timing_seconds, "observation"):
+                        obs_images = tuple(self.env.observe_images() or ())
+            calls = self.request(context, (*obs_images, *self.attachments), tools)
             request = self.policy.usage["api_calls"]
             self.attachments.clear()
             self.batch_results = []
