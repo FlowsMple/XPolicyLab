@@ -17,10 +17,10 @@ description: 多指灵巧手（如 tianji_wujihand2）的抓取、捏取、包�
 
 灵巧手支持 10 种协同预塑形：`open`、`relaxed_open`、`power_wrap`、`precision_pinch`、`tripod_pinch`、`lateral_pinch`、`hook`、`scoop`、`point`、`flat_palm`。不同任务必须匹配对应的手型：
 
-- **细小/薄片/低矮物体（高度 ≤ 3.2 cm，如浅碟、卡片、笔、勺、薄盖）与密集托盘小件**：优先 `precision_pinch`（拇指+食指对指捏合，无名指与小指自动收拢以避开桌面或邻件）或 `lateral_pinch`；直接调用 `propose_hand_grasp(strategy="auto")` 或 `strategy="precision_pinch"` 后用 `move(kind="pick", candidate_id=...)`。当多个小件紧密排列在托盘/台面时，**优先先取最外侧或周边最开阔的物体**，采用俯视 `precision_pinch` 且使捏合轴对齐开阔间隙（避免在邻件间使用宽张的 `power_wrap`/`tripod_pinch` 扫撞邻件）；若 `compliant_close` 报 `scene_path_collision` 撞及相邻物体，立即将捏合轴旋转 90° 对准空隙，或先取走该阻挡邻件腾出净空，不要原地重复宽抓。
+- **细小/薄片/紧凑台面小件（高度 ≤ 6.5 cm 或短边 ≤ 7.5 cm，如浅碟、卡片、笔、勺、薄盖、方块/点心/小盒）与密集托盘小件**：显式调用 `propose_hand_grasp(strategy="precision_pinch")` 或 `strategy="tripod_pinch"`（俯视捏取，无名指与小指收拢避开桌面与邻件），不要在 `strategy="auto"` 返回水平侧扫 `power_wrap` 时直接选用——水平侧扫极易把轻小件或相邻物体扫飞/扫落台面。当多个小件紧密排列在托盘/台面时，**优先先取最外侧或周边最开阔的物体**，采用俯视 `precision_pinch`/`tripod_pinch` 且使捏合轴对齐开阔间隙；若 `compliant_close` 报 `scene_path_collision` 撞及相邻物体，立即将捏合轴旋转 90° 对准空隙，或先取走该阻挡邻件腾出净空，不要原地重复宽抓。
 - **紧贴桌面的超薄物体（无法直接捏起）**：使用外源灵巧操作（Extrinsic Dexterity）——调用 `propose_hand_grasp(strategy="scoop")`，用 `move(kind="touch", candidate_id=...)` 贴靠物体侧缘，小步拖滑至台面边缘或靠住稳定参照物后再换 `precision_pinch` / `lateral_pinch` 捏起。切忌手掌平拍或盲目向下压桌。
 - **宽口径中空容器（碗、盘、大口杯，宽度接近或大于手掌张距）**：不要试图从两侧横跨整个容器。调用 `propose_hand_grasp(strategy="rim_pinch")`（或 `strategy="auto"` 自动触发），用 `precision_pinch` / `tripod_pinch` 从近侧器沿内外对夹并试提。
-- **中大型柱体/盒体（水瓶、罐、杯身、纸盒、工具柄）**：调用 `propose_hand_grasp(strategy="power_wrap")` 或 `strategy="tripod_pinch"`，侧向或斜向接近使掌心朝向物体质心，再包络闭合。
+- **中大型柱体/盒体（高度 > 6.5 cm 且周边开阔的水瓶、罐、杯身、纸盒、工具柄）**：调用 `propose_hand_grasp(strategy="power_wrap")` 或 `strategy="tripod_pinch"`，侧向或斜向接近使掌心朝向物体质心，再包络闭合；若周边紧凑或物体较轻矮，改用俯视 `tripod_pinch`/`precision_pinch` 防侧扫碰翻。
 - **铰接部件（门、抽屉、翻盖、开关、旋钮、锁扣/拨片）**：把实测 `joint` 和 `joint_target` 传入 `propose_hand_grasp`：
   - 按压按钮或向内推关抽屉/门/盖：优先选 `push_point`（食指伸直、其余四指握拳防蹭碰）或 `flat_palm`，先执行 `move(kind="touch", candidate_id=...)` 建立确认受力，再调用 `move(kind="articulate", label=..., joint=..., joint_target=...)` 推进。
   - **向外掀开/拨开贴壁锁扣、薄型翻片、卡扣或盒盖**：切忌依赖单指从上方压住顶面靠摩擦外拉（指尖停在顶面极易打滑，仅产生极小关节位移并触发 `joint_progress_mismatch`）。优先通过 `propose_hand_grasp` / `compute_hand_grasp` 在活动连杆上寻找**下沿铲钩（`scoop`/`hook` 伸入下沿/间隙内侧驱动面）**或**跨侧宽对捏（`tripod_pinch`/`precision_pinch` 夹持连杆两侧面并柔顺闭合）**，`contact_mode="push"` 走 `kind="touch"`，`contact_mode="grasp"` 走 `kind="pick"`（铰接目标自动跳过试提），确认有效受力后再 `kind="articulate"`。
