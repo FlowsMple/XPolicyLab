@@ -128,6 +128,11 @@ def _receipt_two_jaw_state(report):
         return None
     if report.get("released") is True or report.get("detached") is True:
         return False
+    if "is_grasp_contact" in report:
+        if report["is_grasp_contact"] is True:
+            return True
+        if report["is_grasp_contact"] is False:
+            return False
     for key in ("loaded_fingers", "contact_fingers", "remaining_finger_contacts"):
         if key in report:
             names = _distinct_names(report[key])
@@ -894,8 +899,9 @@ def trajectory_tool(spec, memory):
     return Tool("submit_trajectory", "Submit alone. Plan one or more action groups via groups, or provide "
                 "ordered fallback plans via candidates (mutually exclusive with groups) so the server screens "
                 "candidates dry-run and immediately executes the first feasible plan in the same call. For two "
-                "groups, provide a visible expectation or a deterministic gate on the first group only. For "
-                "three to eight groups, attach a fail-closed deterministic gate on every non-final group. "
+                "groups without a gate, provide a visible expectation on the first group only. For gated "
+                "multi-group plans (2–8 groups), attach a fail-closed deterministic gate on every non-final "
+                "group (an optional expectation on the final group is returned with the next observation). "
                 "A single group may include an expectation to review in the next observation. Use a single "
                 "group when later targets need new measurements or fresh candidate IDs.",
                 {"type": "object", "properties": fields,
@@ -931,7 +937,7 @@ def validate_groups(groups, simultaneous_key, solo_action_schemas=()):
         if len(groups) == 2:
             if index == 0 and not has_expectation and not has_gate:
                 raise RejectedAction("Provide a nonempty observable expectation on the first of two groups only.")
-            if index == 1 and has_expectation:
+            if index == 1 and has_expectation and "gate" not in groups[0]:
                 raise RejectedAction("Provide a nonempty observable expectation on the first of two groups only.")
         elif len(groups) >= 3:
             if not is_last and not has_gate:

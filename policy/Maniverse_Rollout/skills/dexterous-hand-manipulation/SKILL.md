@@ -22,8 +22,9 @@ description: 多指灵巧手（如 tianji_wujihand2）的抓取、捏取、包�
 - **宽口径中空容器（碗、盘、大口杯，宽度接近或大于手掌张距）**：不要试图从两侧横跨整个容器。调用 `propose_hand_grasp(strategy="rim_pinch")`（或 `strategy="auto"` 自动触发），用 `precision_pinch` / `tripod_pinch` 从近侧器沿内外对夹并试提。
 - **中大型柱体/盒体（水瓶、罐、杯身、纸盒、工具柄）**：调用 `propose_hand_grasp(strategy="power_wrap")` 或 `strategy="tripod_pinch"`，侧向或斜向接近使掌心朝向物体质心，再包络闭合。
 - **铰接部件（门、抽屉、翻盖、开关、旋钮、锁扣/拨片）**：把实测 `joint` 和 `joint_target` 传入 `propose_hand_grasp`：
-  - 按压按钮、推关抽屉/门/盖，或拨动小型薄片/低阻尼铰接件（如开关、拨片、锁扣）：优先选 `push_point`（食指伸直、其余四指握拳防蹭碰）或 `flat_palm`，先执行 `move(kind="touch", candidate_id=...)` 建立确认受力，再调用 `move(kind="articulate", label=..., joint=..., joint_target=...)` 推进；对薄型小拨件优先单侧推拨，避免反复 `pick` 引发捏持接触误报或回弹。
-  - 拉开抽屉、掀开盒盖、拧转旋钮：选 `hook`、`precision_pinch` 或 `power_wrap`，`contact_mode="push"` 候选走 `kind="touch"`，`contact_mode="grasp"` 候选走 `kind="pick"`（铰接目标自动跳过试提），确认受力后再 `kind="articulate"`。
+  - 按压按钮或向内推关抽屉/门/盖：优先选 `push_point`（食指伸直、其余四指握拳防蹭碰）或 `flat_palm`，先执行 `move(kind="touch", candidate_id=...)` 建立确认受力，再调用 `move(kind="articulate", label=..., joint=..., joint_target=...)` 推进。
+  - **向外掀开/拨开贴壁锁扣、薄型翻片、卡扣或盒盖**：切忌依赖单指从上方压住顶面靠摩擦外拉（指尖停在顶面极易打滑，仅产生极小关节位移并触发 `joint_progress_mismatch`）。优先通过 `propose_hand_grasp` / `compute_hand_grasp` 在活动连杆上寻找**下沿铲钩（`scoop`/`hook` 伸入下沿/间隙内侧驱动面）**或**跨侧宽对捏（`tripod_pinch`/`precision_pinch` 夹持连杆两侧面并柔顺闭合）**，`contact_mode="push"` 走 `kind="touch"`，`contact_mode="grasp"` 走 `kind="pick"`（铰接目标自动跳过试提），确认有效受力后再 `kind="articulate"`。
+  - **尽早切换策略**：若同一预塑形/进场方向连续 1–2 次出现 `grasp_contact_unconfirmed`、`hand_contact_on_moving_link_required` 或单次 `articulate` 进度 `< 0.05 rad`，立即切换手型（如下沿 `scoop`/`hook` 与侧向对捏互换）、加另一手扶稳基座或换臂，不要原地重复顶面触碰，也不要在单回合并行堆砌大量 `compute_hand_grasp` 查询（在 `execute_program` 中逐个筛查，命中 1–2 个可行候选即 `break`）。
 
 ## 3. 柔顺逐指闭合与手型控制
 
@@ -37,4 +38,4 @@ description: 多指灵巧手（如 tianji_wujihand2）的抓取、捏取、包�
 - **抓取确认**：通过 `pick`、`touch` 或 `move(kind="hand", contact_label=...)` 的返回报告检查多指接触分类结果（只要 `is_grasp_contact=true` 即存在对向指组受力，如 `thumb` 与 `index`/`middle`/`palm`，且 `other_load_bearing_contacts` 为空，即可视为有效夹持；不必强求恰好 2 根手指连杆）。如需排查具体连杆受力明细或物体位移，可调用 `inspect_contacts` 查看 `before`/`after` 中的 `contacts`、`object_in_tool` 与 `measured_opening_normalized`。
 - **端到端放置规划与路线预演**：需要把物体放到目标支撑面或窄槽（`strategy="insert_upright"`）时，可直接调用 `propose_functional_transfer` 联合筛选支撑落点与双臂 `propose_hand_grasp` 交付候选；持物后调用 `propose_placement` 会自动基于手部球体检查终端合手/张手净空（`terminal_hand_clearance`）并返回 `entry_motion_preview_input`。需要绕障或比较 2–4 条候选路线时，使用 `preview_motion` 与 `move(kind="pose"|"home", via_poses=[...])` 在零物理步下完成预检。
 - **带载搬运与放置**：搬运时传入 `carry_label` 启用载荷凸体绕障与防滑移监测；放置时优先用 `move(kind="place", ...)`（它会自动检查终端手部净空、承托、分阶段张手释放并安全上撤）。如果物体已就位但某几根手指仍贴靠或挂在容器边缘，调用 `move(kind="disengage", label=...)` 分段松指并沿接触外法线撤腕，再张手回位，避免把已摆好的物体勾歪。
-- **双臂协同稳定**：面对无固定底座、易滑动或高重心的对象（如推拉轻质抽屉、开盖、叠放轻碗、插装），先用辅助臂的 `flat_palm` 或 `power_wrap` 扶稳基座，再由主操作臂完成捏取、推拉或对齐，任务确认稳定后再依次脱离。
+- **双臂协同稳定**：面对无固定底座、易滑动或高重心的对象（如未固定的便携盒/箱体锁扣、轻质抽屉、开盖、叠放轻碗、插装），在单手触碰导致基座移位前（或对无固定基座容器直接前置），先用辅助臂的 `flat_palm` 或向下稳定 `touch` 压稳基座/箱顶，使主操作臂的施力真正转化为关节转动而非把整箱推走；待动作稳定后再依次撤离。

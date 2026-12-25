@@ -274,6 +274,8 @@ class Episode:
         self.last_action_kind = None
         self.timed_ticks = 0
         self.last_reward_status = None
+        self.same_tick_turns = 0
+        self._last_plan_tick = None
 
     def _init_previous_attempt(self, attempt_agent):
         if not isinstance(attempt_agent, dict):
@@ -972,7 +974,7 @@ class Episode:
             self.record_result("group_result", {"request": submission, "group": number, "before_tick": before,
                                "after_tick": self.ticks, "actions": group["actions"], "result": execution})
             if number == len(groups):
-                if len(groups) >= 3 and isinstance(group.get("expectation"), str) and group["expectation"].strip():
+                if len(groups) >= 2 and isinstance(group.get("expectation"), str) and group["expectation"].strip():
                     report["expectation_for_next_observation"] = group["expectation"]
                 break
             next_group = groups[number]
@@ -1056,22 +1058,141 @@ class Episode:
                 break
         return report
 
+    @staticmethod
+    def _explain_schema_error(invalid, schema):
+        """Unwrap opaque oneOf/anyOf schema rejections into concise, actionable field diagnostics."""
+        path = list(invalid.absolute_path)
+        details = {"argument_path": path, "constraint": invalid.validator}
+        message = invalid.message[:500]
+
+        def _extract_required_keys(node):
+            found = []
+            if isinstance(node, dict):
+                req = node.get("required")
+                if isinstance(req, list):
+                    found.extend(k for k in req if isinstance(k, str))
+                for key in ("anyOf", "oneOf", "allOf"):
+                    if isinstance(node.get(key), list):
+                        for item in node[key]:
+                            found.extend(_extract_required_keys(item))
+            return list(dict.fromkeys(found))
+
+        if invalid.validator in ("oneOf", "anyOf") and isinstance(invalid.instance, dict):
+            inst = invalid.instance
+            kind = inst.get("kind")
+            branches = invalid.schema.get(invalid.validator) if isinstance(invalid.schema, dict) else None
+            matched_branch = None
+            if isinstance(kind, str) and isinstance(branches, list):
+                for br in branches:
+                    if not isinstance(br, dict):
+                        continue
+                    k_spec = (br.get("properties") or {}).get("kind")
+                    if isinstance(k_spec, dict) and (
+                        k_spec.get("const") == kind
+                        or (isinstance(k_spec.get("enum"), list) and kind in k_spec["enum"])
+                    ):
+                        matched_branch = br
+                        break
+            if matched_branch is not None:
+                sub_errors = list(Draft202012Validator(matched_branch).iter_errors(inst))
+                if sub_errors:
+                    sub = sub_errors[0]
+                    details["action_kind"] = kind
+                    details["sub_constraint"] = sub.validator
+                    if sub.validator == "not" and isinstance(sub.schema, dict):
+                        forbidden = [k for k in _extract_required_keys(sub.schema.get("not")) if k in inst]
+                        trigger = []
+                        if_node = matched_branch.get("if")
+                        if isinstance(if_node, dict):
+                            trigger = [k for k in _extract_required_keys(if_node) if k in inst]
+                        if forbidden:
+                            details["conflicting_fields"] = forbidden
+                            if trigger:
+                                details["trigger_fields"] = trigger
+                                message = (
+                                    f"Invalid field combination for kind={kind!r}: "
+                                    f"{', '.join(trigger)} cannot be combined with {', '.join(forbidden)}."
+                                )
+                            else:
+                                message = f"Disallowed field combination for kind={kind!r}: {', '.join(forbidden)}."
+                            details["recovery"] = (
+                                "Omit the incompatible field(s) or split the operation into sequential trajectory groups."
+                            )
+                        else:
+                            message = f"Invalid field combination for kind={kind!r}: {sub.message[:300]}"
+                    elif sub.validator == "propertyNames" or "propertyNames" in sub.schema_path:
+                        bad_key = sub.instance if isinstance(sub.instance, str) else None
+                        allowed = (
+                            sub.validator_value
+                            if isinstance(sub.validator_value, list)
+                            else (sub.schema.get("enum") if isinstance(sub.schema, dict) else None)
+                        )
+                        if bad_key:
+                            details["invalid_field"] = bad_key
+                        if isinstance(allowed, list):
+                            details["allowed_fields"] = allowed
+                            message = f"Field {bad_key!r} is not allowed for kind={kind!r}. Allowed: {', '.join(map(str, allowed))}."
+                        else:
+                            message = f"Field {bad_key!r} is not allowed for kind={kind!r}."
+                        details["recovery"] = f"Remove {bad_key!r} or use only fields allowed for kind={kind!r}."
+                    elif sub.validator in ("required", "dependentRequired"):
+                        message = f"Invalid kind={kind!r}: {sub.message[:350]}"
+                        details["recovery"] = f"Supply the required fields for kind={kind!r} (or omit dependent optional fields)."
+                    elif sub.validator == "oneOf" and isinstance(sub.schema, dict) and isinstance(sub.schema.get("oneOf"), list):
+                        modes = [
+                            _extract_required_keys(b)
+                            for b in sub.schema["oneOf"]
+                            if isinstance(b, dict)
+                        ]
+                        mode_names = [m[0] for m in modes if m]
+                        present = [m for m in mode_names if m in inst]
+                        if len(present) > 1:
+                            message = f"kind={kind!r} accepts only one target mode, got conflicting {present}."
+                        elif not present and mode_names:
+                            message = f"kind={kind!r} requires exactly one of {mode_names}."
+                        else:
+                            # Matched target mode failed an inner constraint (e.g. propertyNames on relative_pose/candidate_id)
+                            inner = None
+                            for b in sub.schema["oneOf"]:
+                                if isinstance(b, dict) and any(k in inst for k in _extract_required_keys(b)):
+                                    errs = list(Draft202012Validator(b).iter_errors(inst))
+                                    if errs:
+                                        inner = errs[0]
+                                        break
+                            if inner is not None and (inner.validator == "propertyNames" or "propertyNames" in inner.schema_path):
+                                bad_key = inner.instance
+                                allowed = (
+                                    inner.validator_value
+                                    if isinstance(inner.validator_value, list)
+                                    else (inner.schema.get("enum") if isinstance(inner.schema, dict) else None)
+                                )
+                                message = f"Field {bad_key!r} is not allowed with {present} in kind={kind!r}."
+                                if isinstance(allowed, list):
+                                    details["allowed_fields"] = allowed
+                            else:
+                                message = f"Invalid kind={kind!r}: {(inner.message if inner else sub.message)[:350]}"
+                        details["recovery"] = f"Use a single valid field combination for kind={kind!r}."
+                    else:
+                        message = f"Invalid kind={kind!r}: {sub.message[:400]}"
+            return message, details
+
+        if len(path) == 1 and path[0] in schema.get("properties", {}):
+            prop = schema["properties"][path[0]]
+            if "type" in prop:
+                details["expected_type"] = prop["type"]
+            if path[0] not in schema.get("required", []):
+                details["recovery"] = ("Use the declared JSON type for this property. "
+                                       "If the operation permits its default, omit the property.")
+        return message, details
+
     def _validate_tool_args(self, name, args, validators):
         if name not in validators:
             detail = args.get("error", "Unknown or disabled tool.") if isinstance(args, dict) else "Unknown or disabled tool."
             raise RejectedAction(detail)
         invalid = next(validators[name].iter_errors(args), None)
         if invalid is not None:
-            path = list(invalid.absolute_path)
-            details = {"argument_path": path, "constraint": invalid.validator}
-            if len(path) == 1 and path[0] in validators[name].schema.get("properties", {}):
-                prop = validators[name].schema["properties"][path[0]]
-                if "type" in prop:
-                    details["expected_type"] = prop["type"]
-                if path[0] not in validators[name].schema.get("required", []):
-                    details["recovery"] = ("Use the declared JSON type for this property. "
-                                           "If the operation permits its default, omit the property.")
-            raise RejectedAction(invalid.message[:500], **details)
+            message, details = self._explain_schema_error(invalid, validators[name].schema)
+            raise RejectedAction(message, **details)
 
     def _record_read_side_effects(self, name, args, result, serialized, request, call_index, *, batch=False, origin=None):
         model_result = result
@@ -1292,6 +1413,11 @@ class Episode:
                 callable(getattr(self.policy, "wants_observation_images", None))
                 and callable(getattr(self.env, "observe_images", None))
             )
+            if self._last_plan_tick == self.ticks:
+                self.same_tick_turns += 1
+            else:
+                self._last_plan_tick = self.ticks
+                self.same_tick_turns = 1
             observation = self.observe(include_images=not defer_obs_images)
             context = {"task": self.spec.instruction, "observation_spec": self.spec.observation,
                        "observation": observation.state, "feedback": asdict(self.feedback),
@@ -1305,6 +1431,8 @@ class Episode:
                        "remaining_api_calls": (self.job["max_api_calls"] - self.policy.usage["api_calls"]
                                                - self.prior_usage.get("api_calls", 0)),
                        "remaining_wall_seconds": max(0, int(self.deadline - time.monotonic()))}
+            if self.same_tick_turns >= 3:
+                context["same_tick_planning_turns"] = self.same_tick_turns
             if self.spec.observation.get("navigation") and self.timed_ticks:
                 context["stage_budget"] = stage_budget(context, self.timed_ticks, self.policy.usage["api_calls"],
                                                        self.timing_seconds, self.last_action_kind)

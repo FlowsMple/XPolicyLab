@@ -183,9 +183,10 @@ def operating_notes(context, tools):
     notes = []
     if "execute_program" in by_name:
         notes.append(
-            "Batch dependent read/planning queries in execute_program via tools.<name>(**kwargs); break out of "
-            "grasp/IK loops once 1–2 feasible candidates are found (if `budget_exceeded=True`, return found "
-            "candidates immediately) and print concise incremental findings so partial results survive timeouts."
+            "Batch dependent read/planning queries in execute_program via tools.<name>(**kwargs) rather than "
+            "direct parallel batches of slow grasp/IK calls; break out of grasp/IK loops once 1–2 feasible "
+            "candidates are found (if `budget_exceeded=True`, return found candidates immediately) and print "
+            "concise incremental findings so partial results survive timeouts."
         )
     obs_reward_status = (
         context.get("observation", {}).get("reward_status")
@@ -265,7 +266,9 @@ def operating_notes(context, tools):
     if shared_lift:
         notes.append(
             "Keep the shared lift platform height unchanged (pass current body_joint_state as lift_position_m "
-            "when supported); raise it only when arm reach alone cannot reach the target height or a bimanual co-lift requires it."
+            "when supported); raise it only when arm reach alone cannot reach the target height or a bimanual "
+            "co-lift requires it. Sequence single-arm groups instead of commanding both arms in the same group "
+            "unless executing coordinated shared_carry=true."
         )
     if "inspect_reference_video" in by_name:
         reference = context.get("observation_spec", {}).get("reference_video", {})
@@ -324,6 +327,11 @@ def operating_notes(context, tools):
             "A chained relative_pose failed kinematic preflight after the preceding move. Screen an explicit "
             "reachable target pose or use touch/articulate instead of chaining pose -> relative_pose without screening."
         )
+    if "overlapping_joint_commands" in rejected:
+        notes.append(
+            "Simultaneous dual-arm commands conflicted on a shared body/lift joint (overlapping_joint_commands). "
+            "Command each arm in its own sequential group unless performing coordinated shared_carry=true."
+        )
     if "scene_collision_geometry_missing" in rejected:
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "
                      "depend on it, end_attempt with outcome=blocked and give the obstacle and motion stage.")
@@ -348,7 +356,14 @@ def operating_notes(context, tools):
             notes.append(
                 "Repeated articulate stall detected: compare the measured joint position against its declared "
                 "lower/upper limits. If the joint is already at/near its limit or showed near-zero motion, "
-                "stop retrying articulate with different targets; disengage or re-contact from a new angle."
+                "stop retrying top-edge/friction touches; disengage and re-engage a positive driving face "
+                "(under-lip scoop/hook or opposed side pinch), brace an unfixed base with the opposite arm, or swap arms."
+            )
+        if "pick" in stall_kinds:
+            notes.append(
+                "Repeated pick stall detected: stop retrying similar grasp sites or preshapes on this object. "
+                "Switch approach direction, contact region, or preshape (e.g. under-lip scoop/hook or lateral pinch), "
+                "brace an unfixed base with the opposite arm if the object slides away, or swap arms."
             )
         if "disengage" in stall_kinds:
             notes.append(
@@ -370,6 +385,18 @@ def operating_notes(context, tools):
         notes.append(
             "Multiple trajectory candidate batches were rejected at this tick. Inspect contacts and current clearance, "
             "then isolate one simple single-arm recovery move instead of submitting another large candidate batch."
+        )
+    same_tick_turns = context.get("same_tick_planning_turns")
+    has_tick_rejections = bool(rejected_moves) or any(
+        isinstance(r, dict) and (r.get("rejected") or isinstance(r.get("rejection"), dict))
+        for _, r in receipts
+    )
+    if isinstance(same_tick_turns, int) and same_tick_turns >= 3 and has_tick_rejections:
+        notes.append(
+            f"{same_tick_turns} turns at tick {tick} advanced zero ticks amid rejections. Stop tuning minor "
+            "variations of the same blocked pose/route; switch strategy—move to open workspace clear of robot "
+            "torso/crossbar/obstacles, decompose a large reorientation into lay-on-side + regrasp or bimanual "
+            "handoff, or switch arms."
         )
     return list(dict.fromkeys(notes))
 

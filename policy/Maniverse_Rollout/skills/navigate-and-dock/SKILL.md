@@ -21,7 +21,7 @@ description: 开放环境中目标超出双臂可达范围、被障碍遮挡或�
 
 ## 路径预检与执行（`plan_navigation`）
 
-已有明确位姿、`key_point` 或局部小步微调（`relative_xy_yaw`）时，先调用 `plan_navigation` 预检可行性、路径长度与预计步数，再提交 `move(kind="navigate", ...)`。导航动作必须单独占用一个动作组，不能与机械臂动作同组并行，可按需指定 `position_tolerance_m`、`yaw_tolerance_deg` 或 `turn_in_place_threshold_deg`。
+已有明确位姿、`key_point` 或局部小步微调（`relative_xy_yaw`）时，先调用 `plan_navigation` 预检可行性、路径长度与预计步数，再提交 `move(kind="navigate", ...)`。导航动作必须单独占用一个动作组，不能与机械臂动作同组并行，可按需指定 `position_tolerance_m`、`yaw_tolerance_deg` 或 `turn_in_place_threshold_deg`。当 `propose_base_pose` 显示目标当前超出可达范围需先停靠时，直接先执行 `navigate` 到位再查询 `propose_grasp` / `propose_edge_grasp`，避免停靠前空查抓取候选（底盘移动后旧 `candidate_id` 也会失效）。
 
 对于 ≤ 0.50 m 的无遮挡短距微调或原地转向，可使用 `relative_xy_yaw` 搭配 `direct=true`：当 `lateral=true`（如三全向轮）时会平滑横移而不会原地大幅甩肩，且 `plan_navigation` 会预检直行段障碍净空；若报 `direct_path_obstacle_collision`，先向开阔侧退离或改用 `direct=false`（NavMesh）。如果刚刚推开椅子/箱子等可移动障碍或打开门扇，大障碍位移后系统会自动触发 NavMesh 重烘焙，也可显式传入 `rebake_navmesh=true` 强制刷新后再规划。
 

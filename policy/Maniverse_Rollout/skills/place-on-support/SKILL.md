@@ -11,7 +11,7 @@ description: 叠放、悬挂或放入支座时，判断物体是否已经获得�
 
 在撤手后的新观测中再次检查支撑。场景里已有摆放好的物体时，一并确认刚才的操作是否挤动了它们，再决定下一步。
 
-撤腕被拦住时，可向 `preview_motion` 一次提交 2 至 4 条 `candidates`。对同一个最终腕位，分别检查直达和经过不同中间腕位的路线，用 `via_poses` 指定中间点。结合被挡连杆、物体、预计步数选择通过检查的路线。搬运滑移后，如果执行报告给出 `source_support_recovery.clearance_action`，可将沿原支撑法线撤离的动作和其他方向一同预检，并在移动后复测夹持与支撑。
+撤腕被拦住时，可向 `preview_motion` 一次提交 2 至 4 条 `candidates`。对同一个最终腕位，分别检查直达和经过不同中间腕位的路线，用 `via_poses` 指定中间点。注意 `move(kind="pose")` 传入 `via_poses` 时不能同时携带 `support_label`、`contact_label` 或 `candidate_id`；如需经中间位再落到支撑面，应拆成两个顺序动作组（先无 `support_label` 走到中间位，再执行 `place` 或带 `support_label` 的落位）。结合被挡连杆、物体、预计步数选择通过检查的路线。搬运滑移后，如果执行报告给出 `source_support_recovery.clearance_action`，可将沿原支撑法线撤离的动作和其他方向一同预检，并在移动后复测夹持与支撑。
 
 有具名功能帧时，可用 object_move_target 的 functional_target 计算目标物体姿态。若有 propose_placement，可用这个姿态和允许的调整范围寻找接近承托面的落点与进入方向。候选有 placement_id 时，可用它筛选抓法、计算移动目标并交给 place；否则一起使用该候选的物体姿态和进入偏移。编号只表示已采样的几何意图，仍需检查运动、真实支撑与释放；重新开始运行后需重新查询。
 

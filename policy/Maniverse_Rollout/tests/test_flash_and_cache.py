@@ -917,12 +917,15 @@ class TestIter3HarnessAndFlashUpgrades(unittest.TestCase):
         self.assertEqual(ev["candidate"]["candidate_id"], "hg_99")
         self.assertEqual(ev["computed_grasp_pose"], chg["computed_grasp_pose"])
 
-        # 2. 3-group gated trajectory accepts optional expectation on final group (2-group still forbids it)
+        # 2. Gated 2-group and 3-group trajectories accept optional expectation on final group;
+        # ungated 2-group trajectories still forbid expectation on the second group.
         g_gated = {"actions": [{"arm": "left", "kind": "pose"}], "gate": {"require_arrived": True}}
+        g_exp = {"actions": [{"arm": "left", "kind": "pose"}], "expectation": "Arm reached standoff."}
         g_final_exp = {"actions": [{"arm": "left", "kind": "home"}], "expectation": "Arm parked cleanly."}
         validate_groups([g_gated, g_gated, g_final_exp], "arm")
+        validate_groups([g_gated, g_final_exp], "arm")
         with self.assertRaises(Exception):
-            validate_groups([g_gated, g_final_exp], "arm")
+            validate_groups([g_exp, g_final_exp], "arm")
 
         # 3. operating_notes surfaces joint-limit and current-tick relative_replan_unavailable guidance only when active
         move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "articulate"]}}})
