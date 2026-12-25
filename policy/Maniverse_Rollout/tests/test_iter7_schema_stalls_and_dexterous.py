@@ -946,6 +946,20 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         }, [move_tool]))
         self.assertIn("Omit body", notes)
 
+    def test_round12_additional_properties_schema_diagnostics(self):
+        schema = {
+            "type": "object",
+            "properties": {"target_xy_yaw": {"type": "array"}, "direct": {"type": "boolean"}},
+            "additionalProperties": False,
+        }
+        v = Draft202012Validator(schema)
+        err = next(v.iter_errors({"target_xy_yaw": [1, 2, 0], "position_tolerance_m": 0.1, "yaw_tolerance_deg": 10}))
+        msg, det = Episode._explain_schema_error(err, schema)
+        self.assertEqual(det.get("unexpected_fields"), ["position_tolerance_m", "yaw_tolerance_deg"])
+        self.assertEqual(det.get("allowed_fields"), ["direct", "target_xy_yaw"])
+        self.assertIn("Allowed: direct, target_xy_yaw", msg)
+        self.assertIn("Remove 'position_tolerance_m'", det.get("recovery", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

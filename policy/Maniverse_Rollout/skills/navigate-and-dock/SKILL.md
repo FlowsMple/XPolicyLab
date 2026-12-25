@@ -21,9 +21,9 @@ description: 开放环境中目标超出双臂可达范围、被障碍遮挡或�
 
 ## 路径预检与执行（`plan_navigation`）
 
-已有明确位姿、`key_point` 或局部小步微调（`relative_xy_yaw`）时，先调用 `plan_navigation` 预检可行性、路径长度与预计步数，再提交 `move(kind="navigate", ...)`。导航动作必须单独占用一个动作组，不能与机械臂动作同组并行，可按需指定 `position_tolerance_m`、`yaw_tolerance_deg` 或 `turn_in_place_threshold_deg`。当 `propose_base_pose` 显示目标当前超出可达范围需先停靠时，直接先执行 `navigate` 到位再查询 `propose_grasp` / `propose_edge_grasp`，避免停靠前空查抓取候选（底盘移动后旧 `candidate_id` 也会失效）。
+已有明确位姿、`key_point` 或局部小步微调（`relative_xy_yaw`）时，先调用 `plan_navigation` 预检可行性、路径长度与预计步数，再提交 `move(kind="navigate", ...)`。导航动作必须单独占用一个动作组，不能与机械臂动作同组并行；注意 **`position_tolerance_m`、`yaw_tolerance_deg` 和 `turn_in_place_threshold_deg` 仅属于 `move(kind="navigate", ...)` / `submit_trajectory` 的参数，切勿传给只读工具 `plan_navigation(...)`**（否则会被 schema 拒回）。当 `propose_base_pose` 显示目标当前超出可达范围需先停靠时，直接先执行 `navigate` 到位再查询 `propose_grasp` / `propose_edge_grasp`，避免停靠前空查抓取候选（底盘移动后旧 `candidate_id` 也会失效）。
 
-对于 ≤ 0.50 m 的无遮挡短距微调或原地转向，可使用 `relative_xy_yaw` 搭配 `direct=true`：当 `lateral=true`（如三全向轮）时会平滑横移而不会原地大幅甩肩，且 `plan_navigation` 会预检直行段障碍净空；若报 `direct_path_obstacle_collision`，先向开阔侧退离或改用 `direct=false`（NavMesh）。注意：**长距离移动或绕家具转角时，优先一次提交单段 NavMesh（`direct=false`），切忌把整段路拆成 3–4 个默认严格容差（`0.03 m` / `3°`）的短距 `direct=true` 连续跳跃**（每段末端收敛都要消耗 250–700 物理步，极易耗尽步数预算）；若确需中间过渡路点，请给中间段设置宽松容差（如 `position_tolerance_m=0.10–0.15`、`yaw_tolerance_deg=12–15`），仅在最终操作停靠点使用严格容差。如果刚刚推开椅子/箱子等可移动障碍或打开门扇，大障碍位移后系统会自动触发 NavMesh 重烘焙，也可显式传入 `rebake_navmesh=true` 强制刷新后再规划。
+对于 ≤ 0.50 m 的无遮挡短距微调或原地转向，可使用 `relative_xy_yaw` 搭配 `direct=true`：当 `lateral=true`（如三全向轮）时会平滑横移而不会原地大幅甩肩，且 `plan_navigation` 会预检直行段障碍净空；若报 `direct_path_obstacle_collision`，先向开阔侧退离或改用 `direct=false`（NavMesh）。注意：**长距离移动或绕家具转角时，优先一次提交单段 NavMesh（`direct=false`），切忌把整段路拆成 3–4 个默认严格容差（`0.03 m` / `3°`）的短距 `direct=true` 连续跳跃**（每段末端收敛都要消耗 250–700 物理步，极易耗尽步数预算）；若确需中间过渡路点，请仅在执行动作 `move(kind="navigate")` / `submit_trajectory` 中给中间段设置宽松容差（如 `position_tolerance_m=0.10–0.15`、`yaw_tolerance_deg=12–15`，切勿传给 `plan_navigation`），仅在最终操作停靠点使用严格容差。如果刚刚推开椅子/箱子等可移动障碍或打开门扇，大障碍位移后系统会自动触发 NavMesh 重烘焙，也可显式传入 `rebake_navmesh=true` 强制刷新后再规划。
 
 ## 到达后复核与异常恢复
 

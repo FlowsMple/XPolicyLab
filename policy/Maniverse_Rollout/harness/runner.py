@@ -1372,6 +1372,24 @@ class Episode:
                         message = f"Invalid kind={kind!r}: {sub.message[:400]}"
             return message, details
 
+        if invalid.validator == "additionalProperties" and isinstance(invalid.instance, dict) and isinstance(invalid.schema, dict):
+            props = invalid.schema.get("properties")
+            if isinstance(props, dict):
+                allowed = sorted(k for k in props if isinstance(k, str))
+                unexpected = sorted(k for k in invalid.instance if k not in props)
+                if unexpected:
+                    details["unexpected_fields"] = unexpected
+                if allowed:
+                    details["allowed_fields"] = allowed
+                    message = (
+                        f"Unexpected field(s) {', '.join(repr(k) for k in unexpected)} not allowed here. "
+                        f"Allowed: {', '.join(allowed)}."
+                    )
+                    details["recovery"] = (
+                        f"Remove {', '.join(repr(k) for k in unexpected)} and use only the allowed parameters for this tool."
+                    )
+                return message, details
+
         if len(path) == 1 and path[0] in schema.get("properties", {}):
             prop = schema["properties"][path[0]]
             if "type" in prop:
