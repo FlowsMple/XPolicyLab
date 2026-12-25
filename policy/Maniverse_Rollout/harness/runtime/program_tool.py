@@ -187,6 +187,8 @@ def program_tool_declaration(
         "JSON dict result or raises ProgramToolError(code, report) on rejection. "
         f"Permitted tools: {allowed_summary}. {action_note} "
         "Pre-imported helpers: json, math, np (if numpy is installed). "
+        "Access returned dict fields defensively via .get(...) and wrap fallible planning calls in "
+        "`try: ... except ProgramToolError:` so one rejected query does not abort the program. "
         "Use print() incrementally inside loops for concise stdout (so partial results survive if timeout_s is reached), "
         "break early once 1–2 feasible grasp/IK candidates are found (avoid exhaustive grid sweeps), "
         "and optionally assign a JSON-serializable value to `output`. "

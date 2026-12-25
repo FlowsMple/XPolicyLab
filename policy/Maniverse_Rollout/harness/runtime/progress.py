@@ -6,6 +6,7 @@ from math import isfinite
 
 _GRIP_LOSS = {"articulated_carry_contact_lost", "carry_grip_load_lost", "two_finger_contact_missing",
               "grasp_contact_unconfirmed"}
+_PREGRASP_FAILURES = frozenset({"object_moved_during_pregrasp", "unexpected_pick_contact"})
 _PERSISTENT_STALL_KINDS = frozenset({"articulate", "pick", "place"})
 _SUPPORT_LOSS = {"support_contact_lost", "support_lost_on_release", "support_lost_on_retreat"}
 GRASP_FAILURES = frozenset(_GRIP_LOSS | {"object_did_not_follow_lift", "object_slip", "payload_still_supported"})
@@ -513,6 +514,13 @@ class PhysicalProgress:
                     elif kind == "disengage" and report.get("detached") is True:
                         for k in [k for k in self._stalls if k[1] == arm]:
                             self._stalls.pop(k, None)
+                        for pk in [pk for pk in self._persistent_streaks if pk[0] == "pose" and pk[1] == arm]:
+                            self._persistent_streaks.pop(pk, None)
+                    elif kind == "gripper" and _number(action.get("opening")) and action["opening"] >= .85:
+                        for k in [k for k in self._stalls if k[0] == "pose" and k[1] == arm]:
+                            self._stalls.pop(k, None)
+                        for pk in [pk for pk in self._persistent_streaks if pk[0] == "pose" and pk[1] == arm]:
+                            self._persistent_streaks.pop(pk, None)
                     elif kind == "touch" and ticks:
                         # Touch is a setup step before articulate; clear only touch/hand/disengage stalls,
                         # never articulate or pick stalls.
@@ -542,7 +550,7 @@ class PhysicalProgress:
         old = self._stalls.get(sig)
         reasons = list(old["reasons"]) if old else []
         attempts = (old["attempts"] + 1) if old else 1
-        if kind in _PERSISTENT_STALL_KINDS:
+        if kind in _PERSISTENT_STALL_KINDS or (kind == "pose" and code == "object_slip"):
             pkey = (kind, arm, label)
             p_old = self._persistent_streaks.get(pkey)
             p_reasons = list(p_old["reasons"]) if p_old else []
@@ -615,11 +623,11 @@ class PhysicalProgress:
         stage = _name(report.get("failed_stage")) or _name(rejection.get("stage")) or _name(report.get("stage"))
         sites = _sites(report, reason, primary)
         if (not sites and not is_collision_reason(reason) and not passive_slip
-                and reason not in GRASP_FAILURES | _LIFT_CONTACT | _SUPPORT_LOSS | _ARTICULATION_FAILURES | _DISENGAGE_FAILURES):
+                and reason not in GRASP_FAILURES | _PREGRASP_FAILURES | _LIFT_CONTACT | _SUPPORT_LOSS | _ARTICULATION_FAILURES | _DISENGAGE_FAILURES):
             return
         failed_arm = _name(report.get("arm")) or _name(rejection.get("arm")) or _name(primary.get("arm"))
         stage_pose = _pose(failed_command.get("pose"), 7)
-        key_eligible = bool(sites or reason in GRASP_FAILURES | _ARTICULATION_FAILURES | _DISENGAGE_FAILURES)
+        key_eligible = bool(sites or reason in GRASP_FAILURES | _PREGRASP_FAILURES | _ARTICULATION_FAILURES | _DISENGAGE_FAILURES)
         key = (route, reason, stage, stage_pose, sites, failed_arm) if route and key_eligible else None
         old = next((row for row in self._failures if key is not None and row["key"] == key), None)
         if old:
@@ -704,6 +712,12 @@ class PhysicalProgress:
                 item["recovery"] = (
                     "Repeated home failure near contact. Clear active contact via disengage or a short "
                     "collision-free retreat waypoint before calling home."
+                )
+            elif row["kind"] == "pose" and row.get("last_reason") == "object_slip":
+                item["recovery"] = (
+                    "Repeated object_slip while carrying or rotating this object. Stop attempting large in-air "
+                    "rotations with this grip; set the object down gently (or onto its side on open support), "
+                    "release, and regrasp a balanced body/rim site or switch arms."
                 )
             else:
                 item["recovery"] = (

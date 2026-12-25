@@ -465,6 +465,80 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         list(q.comparisons(compare, remaining_ticks=980))
         self.assertEqual(calls, [("route", 709), ("route", 709), ("route", 720)])
 
+    def test_recovery_queue_retires_non_actionable_insufficient_and_unavailable_entries(self):
+        from Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
+
+        q = RecoveryQueue()
+        grasp_calls = []
+
+        def compare_grasp(kind, pending, *, remaining_ticks):
+            del pending, remaining_ticks
+            grasp_calls.append((kind, q.tick))
+            return {"status": "insufficient_alternatives", "options": []}
+
+        # Slip registers grasp recovery; insufficient_alternatives with no blocked arms retires cleanly
+        # without polluting q.current or re-probing on subsequent actions!
+        q.observe(
+            [{"kind": "pose", "arm": "right_arm", "carry_label": "item", "pose": [0.1, 0.2, 1.0, 1, 0, 0, 0]}],
+            {"interrupted": "object_slip", "arm": "right_arm", "label": "item"},
+            100, 200, {},
+        )
+        entries = list(q.comparisons(compare_grasp, remaining_ticks=500))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["comparison"]["status"], "insufficient_alternatives")
+        self.assertNotIn("item", q.grasps)
+        self.assertFalse(q.current)
+        # Subsequent action on the same object must NOT re-probe stale retired grasp recovery
+        q.observe([{"kind": "gripper", "arm": "right_arm", "opening": 1.0}], {"arrived": True}, 200, 220, {})
+        q.observe([{"kind": "pick", "arm": "right_arm", "label": "item", "candidate_id": "c2"}], {"arrived": True}, 220, 260, {})
+        self.assertEqual(list(q.comparisons(compare_grasp, remaining_ticks=400)), [])
+        self.assertEqual(len(grasp_calls), 1)
+
+        # Route comparison_unavailable retires without polluting q.current (no false effort escalation)
+        q2 = RecoveryQueue()
+        q2.observe(
+            [{"kind": "place", "arm": "left_arm", "label": "part", "object_pose": [0, 0, 1, 1, 0, 0, 0]}],
+            {"rejected": "placement_terminal_hand_collision", "arm": "left_arm", "label": "part"},
+            500, 500, {},
+        )
+        r_entries = list(q2.comparisons(lambda *a, **k: {"status": "comparison_unavailable"}, remaining_ticks=500))
+        self.assertEqual(len(r_entries), 1)
+        self.assertIsNone(q2.route)
+        self.assertFalse(q2.current)
+
+    def test_repeated_pose_slip_and_pregrasp_and_terminal_hand_collision_guidance(self):
+        prog = PhysicalProgress()
+        carry = [{"kind": "pose", "arm": "right_arm", "carry_label": "item", "pose": [0.1, 0.2, 1.0, 1, 0, 0, 0]}]
+        prog.observe(carry, {"interrupted": "object_slip", "arm": "right_arm", "label": "item"}, ticks=80, native_tick=80)
+        self.assertNotIn("action_stalls", prog.context())
+        prog.observe(carry, {"interrupted": "object_slip", "arm": "right_arm", "label": "item"}, ticks=80, native_tick=160)
+        stalls = prog.context().get("action_stalls", [])
+        self.assertEqual(len(stalls), 1)
+        self.assertEqual((stalls[0]["kind"], stalls[0]["last_reason"], stalls[0]["attempts"]), ("pose", "object_slip", 2))
+        self.assertIn("set the object down", stalls[0]["recovery"])
+
+        # Opening gripper clears the pose slip streak cleanly
+        prog.observe([{"kind": "gripper", "arm": "right_arm", "opening": 1.0}], {"arrived": True}, ticks=20, native_tick=180)
+        prog.observe(carry, {"interrupted": "object_slip", "arm": "right_arm", "label": "item"}, ticks=80, native_tick=260)
+        self.assertNotIn("action_stalls", prog.context())
+
+        # object_moved_during_pregrasp is recorded in recent_failures
+        pick_cmd = [{"kind": "pick", "arm": "right_arm", "candidate_id": "c1"}]
+        prog.observe(pick_cmd, {"interrupted": "object_moved_during_pregrasp", "label": "item", "grasp_key": "k1"}, ticks=50, native_tick=310)
+        self.assertEqual(prog.context()["recent_failures"][0]["reason"], "object_moved_during_pregrasp")
+
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick", "place"]}}})
+        notes = "\n".join(operating_notes({
+            "physical_progress": {"action_stalls": [{"kind": "pose", "arm": "right_arm", "last_reason": "object_slip", "attempts": 2}]},
+            "rejected_moves_at_current_tick": [
+                {"rejected": "placement_terminal_hand_collision"},
+                {"rejected": "object_moved_during_pregrasp"},
+            ],
+        }, [move_tool]))
+        self.assertIn("placement_terminal_hand_collision", notes)
+        self.assertIn("object_moved_during_pregrasp", notes)
+        self.assertIn("Repeated object_slip on this held grip", notes)
+
 
 if __name__ == "__main__":
     unittest.main()

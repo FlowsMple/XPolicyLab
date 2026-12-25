@@ -332,6 +332,19 @@ def operating_notes(context, tools):
             "Simultaneous dual-arm commands conflicted on a shared body/lift joint (overlapping_joint_commands). "
             "Command each arm in its own sequential group unless performing coordinated shared_carry=true."
         )
+    if "placement_terminal_hand_collision" in rejected:
+        notes.append(
+            "placement_terminal_hand_collision: the holding hand/gripper collides with recess or container walls at "
+            "full seating depth. Try lateral_adjust_m/rotated yaw, regrasp higher above the object base so fingers "
+            "clear the rim, or for a drop-safe rigid item over an open recess/opening, position cleanly centered a "
+            "few cm above the opening with pose(carry_label=...) and release."
+        )
+    if "object_moved_during_pregrasp" in rejected:
+        notes.append(
+            "object_moved_during_pregrasp: the target shifted or was still settling during pregrasp approach. "
+            "Remeasure its settled pose from the current observation and use a higher/clearer approach or different "
+            "grasp site/arm instead of repeating the same pregrasp."
+        )
     if "scene_collision_geometry_missing" in rejected:
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "
                      "depend on it, end_attempt with outcome=blocked and give the obstacle and motion stage.")
@@ -384,6 +397,12 @@ def operating_notes(context, tools):
             notes.append(
                 "Repeated home stall detected: clear nearby contact via disengage or a short collision-free "
                 "retreat waypoint before calling home."
+            )
+        if any(isinstance(row, dict) and row.get("last_reason") == "object_slip" for row in stalls):
+            notes.append(
+                "Repeated object_slip on this held grip: stop attempting another large in-air rotation with the same "
+                "hold. Set the object down gently (or onto its side on open support), release, and regrasp a balanced "
+                "body/rim site or switch arms."
             )
     if sum(1 for row in rejected_moves if isinstance(row, dict)
            and row.get("rejected") == "all_trajectory_candidates_rejected") >= 2:

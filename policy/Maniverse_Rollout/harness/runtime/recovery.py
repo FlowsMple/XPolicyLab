@@ -482,10 +482,16 @@ class RecoveryQueue:
                         and not pending["deferred"]):
                     ev = pending.get("evidence") or {}
                     self._exhausted_route_keys.add((ev.get("arm"), ev.get("label"), ev.get("reason")))
+                if result.get("status") == "comparison_unavailable" and not pending["deferred"]:
+                    self.route = None
+                    self.current.pop((kind, key), None)
+                    retired = True
             else:
                 pending["last_status"] = result.get("status")
                 pending["observed_arms"] = sorted({*result.get("touching_arms", ()), *result.get("blocked_arms", {})})
-                if result.get("status") == "unavailable" and result.get("reason") in _GRASP_TERMINAL_REASONS:
+                if ((result.get("status") == "unavailable" and result.get("reason") in _GRASP_TERMINAL_REASONS)
+                        or (result.get("status") in ("insufficient_alternatives", "comparison_unavailable")
+                            and not pending["observed_arms"])):
                     self.grasps.pop(key, None)
                     self.current.pop((kind, key), None)
                     retired = True
