@@ -1543,7 +1543,7 @@ class Episode:
         if reply is not None:
             self.geometry_cache_hits += 1
         else:
-            reply = cache.planning_result(name, key) if cache is not None else None
+            reply = cache.planning_result(name, key, args) if cache is not None else None
             if reply is not None:
                 self.planning_cache_hits += 1
             else:
@@ -1555,7 +1555,7 @@ class Episode:
                         self._record_heavy_tool_spend(name, time.monotonic() - t0)
                 if cache is not None:
                     cache.remember_measurement(name, args, key, reply)
-                    cache.remember_planning(name, key, reply)
+                    cache.remember_planning(name, key, reply, args)
         if isinstance(reply, ToolResult):
             self.attachments.extend(reply.images)
             return reply.data

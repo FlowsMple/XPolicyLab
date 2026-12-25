@@ -18,6 +18,7 @@ _CACHEABLE_PLANNING_TOOLS = {
     "propose_grasp", "propose_edge_grasp", "propose_hand_grasp", "compute_hand_grasp",
     "plan_pick_and_place", "propose_placement", "propose_functional_transfer",
     "compute_grasp", "assess_grasp", "preview_motion", "object_move_target",
+    "propose_support_motion", "propose_base_pose", "plan_navigation",
 }
 READ_QUERY_RESULT = Tool("read_query_result", "Read the complete original planning result for a result_id "
                          "shown at the current native tick. This does not rerun the planner.", {
@@ -50,14 +51,18 @@ class CurrentTickQueries:
         self.full_results.clear()
         self.planning_cache.clear()
 
-    def planning_result(self, name, key):
+    def planning_result(self, name, key, args=None):
         if name not in _CACHEABLE_PLANNING_TOOLS:
+            return None
+        if name == "plan_navigation" and isinstance(args, dict) and args.get("rebake_navmesh"):
             return None
         cached = self.planning_cache.get((name, key))
         return deepcopy(cached) if cached is not None else None
 
-    def remember_planning(self, name, key, result):
+    def remember_planning(self, name, key, result, args=None):
         if name not in _CACHEABLE_PLANNING_TOOLS or not isinstance(result, dict):
+            return
+        if name == "plan_navigation" and isinstance(args, dict) and args.get("rebake_navmesh"):
             return
         if "rejected" in result or "error" in result:
             return
@@ -227,7 +232,7 @@ def planning_evidence(name, result, *, remaining_ticks=None, query=None, native_
         return costs
 
     keys = ("reachability", "planning_rejections", "rejections", "next_offset", "next_source_offset", "next_seed_offset",
-            "rejected", "bottom_axis_alignment")
+            "rejected", "bottom_axis_alignment", "time_budget_exhausted")
     evidence = {key: result[key] for key in keys if key in result}
     if result.get("rejected") == "scene_collision_geometry_missing" and "obstacle" in result:
         evidence["obstacle"] = result["obstacle"]

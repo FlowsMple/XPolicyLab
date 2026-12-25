@@ -82,10 +82,11 @@ def compact_action_receipt(receipt):
     if _size(receipt) <= RECEIPT_LIMIT:
         return receipt
     groups = receipt.get("groups") if isinstance(receipt, dict) else None
-    if not isinstance(groups, list) or not 1 <= len(groups) <= 2:
+    if not isinstance(groups, list) or not 1 <= len(groups) <= 8:
         return _bounded(receipt, RECEIPT_LIMIT)
     envelope = {key: value for key, value in receipt.items() if key != "groups"}
-    result = dict(_bounded(envelope, 1400), summary_truncated=True)
-    per_group = (RECEIPT_LIMIT - _size(result) - 32) // len(groups)
+    env_cap = 1400 if len(groups) <= 2 else 900
+    result = dict(_bounded(envelope, env_cap), summary_truncated=True)
+    per_group = max(256, (RECEIPT_LIMIT - _size(result) - 32) // len(groups))
     result["groups"] = [_bounded(group, per_group) for group in groups]
     return result

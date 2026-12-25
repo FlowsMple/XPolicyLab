@@ -17,6 +17,6 @@ description: 叠放、悬挂或放入支座时，判断物体是否已经获得�
 
 夹持变化后，按实测物体相对工具的姿态重查进场。收到 `entry_motion_preview_input` 时可交给 `preview_motion`。终点腕部或张爪空间不足时，在任务允许的平面偏移内用 `lateral_adjust_m` 比较落点。已有 `recommended_place_action` 时，执行后复测支撑、释放和撤腕。
 
-若放入凹槽、卡位、深杯或窄容器时 `place` 报 `placement_terminal_hand_collision`（终端手部/夹指与槽壁或容器沿冲突），不要原地反复微调同类 `place`：优先调整物体平面转角、`lateral_adjust_m` 或改抓更高位置使夹指高于槽沿；对于上方敞开且可安全短距下落的刚体，也可改用 `pose(carry_label=...)` 将物体正对槽口上方数厘米停稳后松爪释放，利用重力自然落位再复测稳态。
+若放入凹槽、卡位、深杯或窄容器时 `place` 报 `placement_terminal_hand_collision`（终端手部/夹指与槽壁或容器沿冲突），不要原地反复微调同类 `place`：优先调整物体平面转角、`lateral_adjust_m` 或改抓更高位置使夹指高于槽沿；对于上方敞开且可安全短距下落的刚体，也可改用 `pose(carry_label=...)` 将物体正对槽口上方数厘米停稳后松爪释放，利用重力自然落位再复测稳态。对于上方有顶板或层板遮挡的低净空柜格/隔层，切忌自上而下垂直落位（腕部和夹指易撞顶板触发 `placement_terminal_hand_collision` / `finger_fixture_collision`）：优先采用侧向或后部抓取并配合水平前向进场姿态（`approach_offset_m` 沿敞开开口方向而非纯 `+Z`），使持物手水平进出隔层。
 
 若使用多指灵巧手，释放阶段优先通过 `place` 或 `move(kind="hand", preshape="open")` 分段展开五指；如手指贴靠碗沿或狭窄槽位，先执行 `move(kind="disengage", label=...)` 沿接触外法线撤离，确认无勾带后再回位。

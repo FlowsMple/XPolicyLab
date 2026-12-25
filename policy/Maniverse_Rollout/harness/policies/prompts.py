@@ -156,9 +156,13 @@ def proposal_notes(name, result, tools, kinds):
                        "Inspect best_partial_progress and stage rejections; try an explicit arm or smaller "
                        "approach_m/lift_m via assess_grasp or propose_edge_grasp, or consider a handover "
                        "instead of repeating the same broad query.")
-    if name == "propose_hand_grasp" and result.get("time_budget_exhausted"):
-        yield ("propose_hand_grasp hit its planning time budget. Inspect any returned candidates, narrow "
-               "strategy/arm, or call compute_hand_grasp directly on the target face/edge instead of repeating broad queries.")
+    if name in (
+        "propose_hand_grasp", "propose_edge_grasp", "propose_grasp",
+        "propose_functional_transfer", "propose_support_motion", "propose_placement",
+    ) and result.get("time_budget_exhausted"):
+        yield (f"{name} hit its planning time budget. Inspect any returned candidates and rejection summary; "
+               "narrow arm/strategy/offset, switch to compute_grasp/compute_hand_grasp/assess_grasp on a specific "
+               "face or edge, or try the other arm/standoff instead of repeating the same broad query.")
     if result.get("transfer_budget"):
         yield ("Compare costs for complete routes. A pickup-only subtotal leaves delivery, gripper "
                "operations and any return travel to price against remaining_ticks.")
@@ -359,6 +363,18 @@ def operating_notes(context, tools):
         notes.append(
             "measured_payload_requires_carry_label: the gripper currently holds a load-bearing object. Pass "
             "carry_label=<held_label> on pose/home moves (not contact_label), or release/disengage the object first."
+        )
+    if "effect_not_achieved" in rejected:
+        notes.append(
+            "effect_not_achieved: sliding contact failed to move the target. Avoid top-surface downward friction "
+            "dragging on flat high-friction objects; position closed jaws beside the vertical side face (a few mm "
+            "clear of the support surface) and push laterally toward the nearest open edge to create an overhang."
+        )
+    if "moving_link_lacks_thin_push_surface" in rejected:
+        notes.append(
+            "moving_link_lacks_thin_push_surface: this articulated link cannot be pushed via propose_edge_grasp("
+            "contact_mode='push'). Switch to grasp/clamp mode (omit contact_mode='push'), compute_grasp/assess_grasp "
+            "on an edge/handle, or a screened closed-jaw raw pose push against the link's outer face."
         )
     if "scene_collision_geometry_missing" in rejected:
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "

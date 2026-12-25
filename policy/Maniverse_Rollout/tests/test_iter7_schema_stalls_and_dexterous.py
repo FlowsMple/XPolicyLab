@@ -757,6 +757,54 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
             self.assertIn("measured_payload_requires_carry_label", notes)
             self.assertIn("propose_hand_grasp hit its planning time budget", notes)
 
+    def test_round5_generic_timeout_evidence_nav_cache_and_multigroup_receipt(self):
+        from Maniverse_Rollout.harness.runtime.action_receipt import compact_action_receipt
+        from Maniverse_Rollout.harness.runtime.query_context import CurrentTickQueries, arguments_key, planning_evidence
+
+        # 1. planning_evidence preserves time_budget_exhausted for ALL proposal tools (not only plan_pick_and_place)
+        ev = planning_evidence("propose_edge_grasp", {"candidates": [], "time_budget_exhausted": True, "rejections": {"no_ik": 4}})
+        self.assertIs(ev.get("time_budget_exhausted"), True)
+
+        # 2. Same-tick planning cache caches plan_navigation / propose_base_pose / propose_support_motion,
+        #    except plan_navigation(rebake_navmesh=True) which always bypasses cache
+        cache = CurrentTickQueries()
+        nav_args = {"target_xy_yaw": [1.0, 2.0, 0.0]}
+        nav_key = arguments_key(nav_args)
+        cache.remember_planning("plan_navigation", nav_key, {"feasible": True, "ticks": 120}, nav_args)
+        self.assertEqual(cache.planning_result("plan_navigation", nav_key, nav_args), {"feasible": True, "ticks": 120})
+        rebake_args = {"target_xy_yaw": [1.0, 2.0, 0.0], "rebake_navmesh": True}
+        rebake_key = arguments_key(rebake_args)
+        cache.remember_planning("plan_navigation", rebake_key, {"feasible": True, "ticks": 120}, rebake_args)
+        self.assertIsNone(cache.planning_result("plan_navigation", rebake_key, rebake_args))
+        bp_args = {"label": "target_table"}
+        bp_key = arguments_key(bp_args)
+        cache.remember_planning("propose_base_pose", bp_key, {"candidates": [{"xy_yaw": [1, 2, 0]}]}, bp_args)
+        self.assertIsNotNone(cache.planning_result("propose_base_pose", bp_key, bp_args))
+
+        # 3. compact_action_receipt preserves per-group summaries for 3-8 group trajectories
+        big_groups = [{"arrived": True, "applied_ticks": 100 + i, "blob": "x" * 2500} for i in range(4)]
+        compacted = compact_action_receipt({"groups": big_groups, "selected_candidate_id": "plan_a"})
+        self.assertIsInstance(compacted["groups"], list)
+        self.assertEqual(len(compacted["groups"]), 4)
+        self.assertTrue(all(g.get("arrived") is True for g in compacted["groups"]))
+
+        # 4. Generic prompt notes for propose_edge_grasp timeout, effect_not_achieved, and moving_link_lacks_thin_push_surface
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "touch", "articulate"]}}})
+        edge_tool = Tool("propose_edge_grasp", "PEG", {"type": "object"})
+        notes = "\n".join(operating_notes({
+            "native_tick": 100,
+            "planning_queries_at_current_tick": [
+                {"tool": "propose_edge_grasp", "time_budget_exhausted": True},
+            ],
+            "rejected_moves_at_current_tick": [
+                {"rejected": "effect_not_achieved"},
+                {"rejected": "moving_link_lacks_thin_push_surface"},
+            ],
+        }, [move_tool, edge_tool]))
+        self.assertIn("propose_edge_grasp hit its planning time budget", notes)
+        self.assertIn("Avoid top-surface downward friction", notes)
+        self.assertIn("moving_link_lacks_thin_push_surface", notes)
+
 
 if __name__ == "__main__":
     unittest.main()
