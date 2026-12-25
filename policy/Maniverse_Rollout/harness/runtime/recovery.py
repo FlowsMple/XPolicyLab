@@ -23,6 +23,7 @@ _GRASP_TERMINAL_REASONS = frozenset({
     "target_out_of_arm_reach",
 })
 _NON_ROUTE_RECOVERY_KINDS = frozenset({"hand", "gripper", "disengage", "navigate"})
+_NON_ROUTE_RECOVERY_REASONS = frozenset({"unexpected_pick_contact", "placement_terminal_hand_collision"})
 
 
 def source_gravity_metrics(row):
@@ -395,7 +396,10 @@ class RecoveryQueue:
                            and bool(arm and label and grasp_key))
         non_route_only = (
             not partial_push and not contact_stop
-            and all(a.get("kind") in _NON_ROUTE_RECOVERY_KINDS for a in active)
+            and (
+                all(a.get("kind") in _NON_ROUTE_RECOVERY_KINDS for a in active)
+                or reason in _NON_ROUTE_RECOVERY_REASONS
+            )
         )
         if (collision or partial_push or contact_stop) and active and not blocked_closure and not non_route_only:
             cause = contact_stop or ({**evidence, "reason": reason} if collision else partial_push)

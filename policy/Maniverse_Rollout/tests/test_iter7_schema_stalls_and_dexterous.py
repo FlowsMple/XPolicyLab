@@ -502,8 +502,8 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         # Route comparison_unavailable retires without polluting q.current (no false effort escalation)
         q2 = RecoveryQueue()
         q2.observe(
-            [{"kind": "place", "arm": "left_arm", "label": "part", "object_pose": [0, 0, 1, 1, 0, 0, 0]}],
-            {"rejected": "placement_terminal_hand_collision", "arm": "left_arm", "label": "part"},
+            [{"kind": "pose", "arm": "left_arm", "pose": [0, 0, 1, 1, 0, 0, 0]}],
+            {"rejected": "robot_scene_sweep_collision", "arm": "left_arm", "obstacle": "wall"},
             500, 500, {},
         )
         r_entries = list(q2.comparisons(lambda *a, **k: {"status": "comparison_unavailable"}, remaining_ticks=500))
@@ -922,6 +922,29 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
             self.assertIn("plan_pick_and_place on 'small_box' returned empty or timed out 2 times", notes_repeated)
             self.assertIn("compute_hand_grasp", notes_repeated)
             self.assertIn("carried_object_path_obstructed", notes_repeated)
+
+    def test_round10_skip_non_route_reasons_and_contact_body_mismatch_note(self):
+        # unexpected_pick_contact and placement_terminal_hand_collision do not register dead route comparisons
+        q = RecoveryQueue()
+        q.observe(
+            [{"kind": "pick", "arm": "left_arm", "candidate_id": "c1"}],
+            {"interrupted": "unexpected_pick_contact", "failed_stage": "approach", "arm": "left_arm", "label": "part"},
+            100, 200, {"c1": {"label": "part"}},
+        )
+        self.assertIsNone(q.route)
+        q.observe(
+            [{"kind": "place", "arm": "left_arm", "label": "part", "object_pose": [0, 0, 1, 1, 0, 0, 0]}],
+            {"rejected": "placement_terminal_hand_collision", "arm": "left_arm", "label": "part"},
+            200, 200, {},
+        )
+        self.assertIsNone(q.route)
+
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "articulate"]}}})
+        notes = "\n".join(operating_notes({
+            "native_tick": 10,
+            "rejected_moves_at_current_tick": [{"rejected": "contact_body_is_not_joint_moving_link"}],
+        }, [move_tool]))
+        self.assertIn("Omit body", notes)
 
 
 if __name__ == "__main__":

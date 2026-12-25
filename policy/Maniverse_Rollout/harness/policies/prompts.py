@@ -425,6 +425,12 @@ def operating_notes(context, tools):
             "Lift higher into open workspace clear of nearby surfaces and robot torso/crossbar (or add via_poses "
             "around the obstacle) before rotating or translating."
         )
+    if "contact_body_is_not_joint_moving_link" in rejected or "unknown_contact_body" in rejected:
+        notes.append(
+            "contact_body_is_not_joint_moving_link / unknown_contact_body: the supplied body name does not match the "
+            "joint's moving link. Omit body (let propose_edge_grasp auto-select the moving link) or pass the exact "
+            "child_link name from inspect_geometry(include_joint_frames=True)."
+        )
     if "scene_collision_geometry_missing" in rejected:
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "
                      "depend on it, end_attempt with outcome=blocked and give the obstacle and motion stage.")
