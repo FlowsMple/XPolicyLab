@@ -851,6 +851,37 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertIn("Repeated pose arrival_mismatch", jaw_notes)
         self.assertIn("support_motion_requires_rigid_target", jaw_notes)
 
+    def test_round7_candidate_screening_tracks_heavy_spend_and_idle_arm_note(self):
+        class TimedPreviewEnv:
+            def preview_trajectory_candidate(self, groups, *, max_ticks=None, pending=None):
+                time.sleep(0.01)
+                return {"native_tick": 0, "feasible": False, "screened": True,
+                        "rejection": {"rejected": "robot_scene_sweep_collision"}}
+
+        with TemporaryDirectory() as tmp:
+            ep = Episode(TimedPreviewEnv(), None, {"max_ticks": 1000}, Path(tmp), time.monotonic() + 30)
+            ep.trace = io.StringIO()
+            plan = {
+                "candidates": [
+                    {"id": "c1", "groups": [{"actions": [{"kind": "pose", "arm": "right_arm", "pose": [0.1, 0, 1, 1, 0, 0, 0]}]}]},
+                    {"id": "c2", "groups": [{"actions": [{"kind": "pose", "arm": "right_arm", "pose": [0.2, 0, 1, 1, 0, 0, 0]}]}]},
+                ]
+            }
+            ep._select_trajectory_candidate(plan, submission=1)
+            self.assertEqual(ep.tick_heavy_calls, 2)
+            self.assertEqual(ep.tick_heavy_by_tool.get("preview_motion"), 2)
+            self.assertGreater(ep.tick_heavy_seconds, 0.015)
+
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick"]}}})
+        notes = "\n".join(operating_notes({
+            "native_tick": 100,
+            "rejected_moves_at_current_tick": [
+                {"rejected": "all_trajectory_candidates_rejected"},
+                {"rejected": "all_trajectory_candidates_rejected"},
+            ],
+        }, [move_tool]))
+        self.assertIn("swap to the opposite idle arm", notes)
+
 
 if __name__ == "__main__":
     unittest.main()

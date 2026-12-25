@@ -937,6 +937,7 @@ class Episode:
         remaining = self.job["max_ticks"] - self.ticks
         env_screen = getattr(self.env, "preview_trajectory_candidate", None)
         if callable(env_screen):
+            t0 = time.monotonic()
             try:
                 with measure_seconds(self.query_seconds, "preview_motion"):
                     try:
@@ -945,6 +946,8 @@ class Episode:
                         preview = env_screen(groups, max_ticks=remaining)
             except RejectedAction as error:
                 preview = {"feasible": False, "rejection": error.report()}
+            finally:
+                self._record_heavy_tool_spend("preview_motion", time.monotonic() - t0)
             if isinstance(preview, ToolResult):
                 preview = preview.data
             if isinstance(preview, dict) and "feasible" in preview:
@@ -971,8 +974,10 @@ class Episode:
         rejected_candidates = []
         pending = {}
         screen_started = time.monotonic()
-        raw_budget = self.job.get("candidate_screening_max_seconds", 45.0)
-        screen_budget = float(raw_budget) if type(raw_budget) in (int, float) else 45.0
+        raw_budget = self.job.get("candidate_screening_max_seconds", 30.0)
+        screen_budget = float(raw_budget) if type(raw_budget) in (int, float) else 30.0
+        if screen_budget > 0.0 and self.tick_heavy_seconds >= 45.0:
+            screen_budget = min(screen_budget, 15.0)
         min_screened = 2
         screened_uncached = 0
         for index, candidate in enumerate(plan["candidates"]):

@@ -476,7 +476,8 @@ def operating_notes(context, tools):
            and row.get("rejected") == "all_trajectory_candidates_rejected") >= 2:
         notes.append(
             "Multiple trajectory candidate batches were rejected at this tick. Inspect contacts and current clearance, "
-            "then isolate one simple single-arm recovery move instead of submitting another large candidate batch."
+            "then isolate one simple single-arm recovery move, swap to the opposite idle arm if within reach, or "
+            "change approach direction instead of submitting another large batch on the same blocked route."
         )
     same_tick_turns = context.get("same_tick_planning_turns")
     has_tick_rejections = bool(rejected_moves) or any(
