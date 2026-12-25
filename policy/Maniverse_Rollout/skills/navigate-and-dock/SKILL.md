@@ -29,7 +29,7 @@ description: 开放环境中目标超出双臂可达范围、被障碍遮挡或�
 
 每次 `navigate` 结束后，先核对回执中的 `arrived`、`position_error_m`、`yaw_error_deg` 以及新观测的 `base_pose` 与相机图像。底盘移动会改变所有物体相对机器人的可达性，移动前生成的 `candidate_id` 与抓取/放置规划会立即失效，停靠到位后必须重新查询 `inspect_scene`、`propose_grasp` 或 `propose_placement`。
 
-- `navmesh_no_path_found` / `navmesh_target_outside_projection_tolerance`：检查目标是否落入障碍内部或通道被可移动障碍阻挡；增大 `standoff_m`、改用 `propose_base_pose` 换侧停靠，或先移开阻挡物并以 `rebake_navmesh=true` 重规划。
+- `navmesh_no_path_found` / `navmesh_target_outside_projection_tolerance`：检查目标是否落入障碍内部或通道被可移动障碍阻挡；不要连续盲扫 10+ 个相邻 XY 坐标，先读取首次拒回中的 `projected_endpoint_env` 确认可行走区边界，适度放宽 `target_projection_tolerance_m`（如 `0.5–1.0`）或增大 `max_standoff_m`、改用 `propose_base_pose` 换侧停靠，或先移开阻挡物并以 `rebake_navmesh=true` 重规划。
 - `direct_move_exceeds_limit` / `direct_path_obstacle_collision`：改用 `direct=false` 走 NavMesh，或先向开阔方向小步退离再调整。
 - `navigation_unexpected_contact` / `base_tilt_exceeded`：核对碰撞连杆与障碍物，收回外伸机械臂、调开 `left_joint` 高度并换留有更大净空的路线。
 - `navigation_arrival_mismatch` / `navigation_path_incomplete`：对照实测 `base_pose` 与目标误差，拆短路段或补一次短距微调；若持续受阻，检查周边低矮障碍并重新调用 `propose_base_pose` 换站位。

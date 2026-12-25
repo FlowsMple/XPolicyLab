@@ -156,6 +156,9 @@ def proposal_notes(name, result, tools, kinds):
                        "Inspect best_partial_progress and stage rejections; try an explicit arm or smaller "
                        "approach_m/lift_m via assess_grasp or propose_edge_grasp, or consider a handover "
                        "instead of repeating the same broad query.")
+    if name == "propose_hand_grasp" and result.get("time_budget_exhausted"):
+        yield ("propose_hand_grasp hit its planning time budget. Inspect any returned candidates, narrow "
+               "strategy/arm, or call compute_hand_grasp directly on the target face/edge instead of repeating broad queries.")
     if result.get("transfer_budget"):
         yield ("Compare costs for complete routes. A pickup-only subtotal leaves delivery, gripper "
                "operations and any return travel to price against remaining_ticks.")
@@ -257,7 +260,8 @@ def operating_notes(context, tools):
     if "gripper" in kinds and "contact_label" in move_props and "hand" not in kinds:
         notes.append(
             "When closing a parallel-jaw gripper directly onto an aligned rigid target (kind=gripper, opening<1), "
-            "pass contact_label=<target> so expected finger-target contact is measured instead of rejected as a sweep collision."
+            "pass contact_label=<target> so expected finger-target contact is measured instead of rejected as a sweep collision "
+            "(contact_label applies only to listed rigid objects—omit it when closing on an articulated link/fixture, or use pick/touch)."
         )
     shared_lift = (
         isinstance(context.get("observation_spec", {}).get("shared_motion_joints"), dict)
@@ -345,6 +349,17 @@ def operating_notes(context, tools):
             "Remeasure its settled pose from the current observation and use a higher/clearer approach or different "
             "grasp site/arm instead of repeating the same pregrasp."
         )
+    if "disengage_requires_supported_object" in rejected or "disengage_requires_physical_object" in rejected:
+        notes.append(
+            "disengage applies only to a contacted/grasped movable or supported object. When fingers are on a fixed "
+            "surface, already clear, or detaching from an unloaded articulated link, open the gripper directly or "
+            "retreat along a short collision-free pose waypoint instead of repeating disengage."
+        )
+    if "measured_payload_requires_carry_label" in rejected:
+        notes.append(
+            "measured_payload_requires_carry_label: the gripper currently holds a load-bearing object. Pass "
+            "carry_label=<held_label> on pose/home moves (not contact_label), or release/disengage the object first."
+        )
     if "scene_collision_geometry_missing" in rejected:
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "
                      "depend on it, end_attempt with outcome=blocked and give the obstacle and motion stage.")
@@ -431,6 +446,28 @@ def operating_notes(context, tools):
             "grasp/IK/preview_motion/object_move_target grids at this tick; act on the best feasible candidate "
             "via submit_trajectory(candidates=[...]) or change arm/workspace strategy."
         )
+    base_drifts = context.get("articulated_base_drift")
+    if isinstance(base_drifts, list) and base_drifts:
+        for row in base_drifts[:2]:
+            if not isinstance(row, dict) or not row.get("label"):
+                continue
+            drift_cm = float(row.get("drift_m", 0.0)) * 100.0
+            delta = row.get("delta_xyz_m")
+            idle = row.get("idle_arms") or []
+            if idle:
+                notes.append(
+                    f"Unfixed articulated object {row['label']!r} has shifted {drift_cm:.1f} cm "
+                    f"(delta={delta} m) from its initial pose while {', '.join(idle)} is idle. "
+                    f"Brace its main body/base with {idle[0]} (e.g. downward stabilizing touch/flat_palm) before "
+                    "actuating its movable link so force turns the joint instead of sliding the object, or swap arms "
+                    "to approach from the symmetric side."
+                )
+            else:
+                notes.append(
+                    f"Unfixed articulated object {row['label']!r} has shifted {drift_cm:.1f} cm "
+                    f"(delta={delta} m) from its initial pose during link actuation. Re-query candidates at its "
+                    "current pose and avoid pushing along the drift direction."
+                )
     return list(dict.fromkeys(notes))
 
 

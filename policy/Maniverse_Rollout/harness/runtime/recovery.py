@@ -22,6 +22,7 @@ _GRASP_PREREQUISITE_STATUSES = frozenset({
 _GRASP_TERMINAL_REASONS = frozenset({
     "target_out_of_arm_reach",
 })
+_NON_ROUTE_RECOVERY_KINDS = frozenset({"hand", "gripper", "disengage", "navigate"})
 
 
 def source_gravity_metrics(row):
@@ -392,7 +393,11 @@ class RecoveryQueue:
         blocked_closure = (collision and before < after and primary.get("kind") == "pick" and primary.get("test_lift") is not False
                            and evidence.get("failed_stage") == "close" and candidate.get("lift_pose") is not None
                            and bool(arm and label and grasp_key))
-        if (collision or partial_push or contact_stop) and active and not blocked_closure:
+        non_route_only = (
+            not partial_push and not contact_stop
+            and all(a.get("kind") in _NON_ROUTE_RECOVERY_KINDS for a in active)
+        )
+        if (collision or partial_push or contact_stop) and active and not blocked_closure and not non_route_only:
             cause = contact_stop or ({**evidence, "reason": reason} if collision else partial_push)
             if arm:
                 cause.setdefault("arm", arm)
@@ -417,7 +422,12 @@ class RecoveryQueue:
                 if setup_goal:
                     self.route["push_setup_goal"] = setup_goal
                 self.current.pop(("route", None), None)
-        if before < after and arm and label and (blocked_closure or reason in GRASP_FAILURES | {"passive_object_slip"}):
+        articulated_pick = (
+            primary.get("kind") == "pick"
+            and (primary.get("test_lift") is False or bool(candidate.get("joint")) or bool(report.get("joint")))
+        )
+        if (before < after and arm and label and not articulated_pick
+                and (blocked_closure or reason in GRASP_FAILURES | {"passive_object_slip"})):
             origin = self.sources.get((arm, label), {})
             pending = {**origin, "due": True, "arm": arm, "label": label, "failed_tick": after,
                        "reason": reason, "evidence": evidence}

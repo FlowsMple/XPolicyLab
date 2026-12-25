@@ -280,11 +280,15 @@ class Episode:
         self.tick_heavy_calls = 0
         self.tick_heavy_seconds = 0.0
         self.tick_heavy_by_tool = {}
+        self._rejected_candidate_preflights = {}
+        self._articulated_initial_pos = {}
+        self._articulated_link_ops = {}
 
     def _reset_tick_planning_spend(self):
         self.tick_heavy_calls = 0
         self.tick_heavy_seconds = 0.0
         self.tick_heavy_by_tool.clear()
+        self._rejected_candidate_preflights.clear()
 
     def _record_heavy_tool_spend(self, name, elapsed_s):
         self.tick_heavy_calls += 1
@@ -655,6 +659,67 @@ class Episode:
                     entry["source_query"] = origin
                 self.visible_candidates[row["candidate_id"]] = entry
 
+    def _articulated_base_drift(self, state):
+        """Detect unfixed articulated objects drifting from their initial pose during link manipulation."""
+        if not isinstance(state, dict):
+            return []
+        summary = state.get("scene_summary")
+        if not isinstance(summary, dict):
+            return []
+        for label, row in summary.items():
+            if not isinstance(label, str) or not isinstance(row, dict) or row.get("kind") != "articulated":
+                continue
+            pose = row.get("pose")
+            if (isinstance(pose, (list, tuple)) and len(pose) >= 3
+                    and all(type(v) in (int, float) and math.isfinite(v) for v in pose[:3])):
+                self._articulated_initial_pos.setdefault(label, (float(pose[0]), float(pose[1]), float(pose[2])))
+        if not self._articulated_link_ops:
+            return []
+        tool_pose = state.get("tool_pose")
+        all_arms = sorted(a for a in tool_pose if isinstance(a, str)) if isinstance(tool_pose, dict) else []
+        contacts = state.get("active_contacts_summary") if isinstance(state.get("active_contacts_summary"), dict) else {}
+        held = contacts.get("held") if isinstance(contacts.get("held"), dict) else {}
+        arm_contacts = contacts.get("arm_contacts") if isinstance(contacts.get("arm_contacts"), dict) else {}
+        prog_objects = self.progress.context().get("objects", {})
+        drifts = []
+        for label, last_arm in self._articulated_link_ops.items():
+            init_pos = self._articulated_initial_pos.get(label)
+            row = summary.get(label)
+            if init_pos is None or not isinstance(row, dict):
+                continue
+            pose = row.get("pose")
+            if (not isinstance(pose, (list, tuple)) or len(pose) < 3
+                    or not all(type(v) in (int, float) and math.isfinite(v) for v in pose[:3])):
+                continue
+            # Skip objects intentionally picked/lifted as whole payloads.
+            if label in held.values():
+                continue
+            obj_prog = prog_objects.get(label, {})
+            if any(
+                isinstance(arm_info, dict) and (arm_info.get("independent_lift") or {}).get("status") == "confirmed"
+                for arm_info in (obj_prog.get("arms") or {}).values()
+            ):
+                continue
+            dx, dy, dz = float(pose[0]) - init_pos[0], float(pose[1]) - init_pos[1], float(pose[2]) - init_pos[2]
+            drift_m = math.hypot(dx, dy, dz)
+            if drift_m < 0.025:
+                continue
+            bracing_arms = [
+                a for a in all_arms
+                if a != last_arm and isinstance(arm_contacts.get(a), list) and label in arm_contacts[a]
+            ]
+            if bracing_arms:
+                continue
+            idle_arms = [a for a in all_arms if a != last_arm and a not in held]
+            drifts.append({
+                "label": label,
+                "drift_m": round(drift_m, 3),
+                "delta_xyz_m": [round(dx, 3), round(dy, 3), round(dz, 3)],
+                "last_arm": last_arm,
+                "idle_arms": idle_arms,
+            })
+        return drifts
+
     def observe_execution(self, actions, report, before, after, feedback=None):
         actions = resolved_pose_actions(actions, report)
         cost = observed_transfer_timing(actions, report, before, after)
@@ -668,6 +733,28 @@ class Episode:
         if callable(self.compare_recovery):
             self.recovery.observe(actions, report, before, after, self.visible_candidates)
         if before < after:
+            for action in actions:
+                if not isinstance(action, dict):
+                    continue
+                kind = action.get("kind")
+                cand = self.visible_candidates.get(action.get("candidate_id"), {})
+                is_link_op = (
+                    kind in ("articulate", "touch")
+                    or (kind == "pick" and (
+                        action.get("test_lift") is False
+                        or bool(cand.get("joint"))
+                        or (isinstance(report, dict) and bool(report.get("joint")))
+                    ))
+                )
+                if is_link_op:
+                    op_arm = action.get("arm")
+                    op_label = (
+                        action.get("label")
+                        or (report.get("label") if isinstance(report, dict) else None)
+                        or cand.get("label")
+                    )
+                    if isinstance(op_arm, str) and op_arm and isinstance(op_label, str) and op_label:
+                        self._articulated_link_ops[op_label] = op_arm
             self.visible_candidates.clear()
 
     def refresh_recovery(self):
@@ -883,12 +970,55 @@ class Episode:
     def _select_trajectory_candidate(self, plan, submission):
         rejected_candidates = []
         pending = {}
+        screen_started = time.monotonic()
+        raw_budget = self.job.get("candidate_screening_max_seconds", 45.0)
+        screen_budget = float(raw_budget) if type(raw_budget) in (int, float) else 45.0
+        min_screened = 2
+        screened_uncached = 0
         for index, candidate in enumerate(plan["candidates"]):
+            first_actions = candidate["groups"][0]["actions"]
+            uses_confirm = any(isinstance(a, dict) and a.get("confirm_collision") for a in first_actions)
+            cache_key = None if uses_confirm else arguments_key(first_actions)
+            if cache_key is not None and cache_key in self._rejected_candidate_preflights:
+                cached_screen = self._rejected_candidate_preflights[cache_key]
+                trace_event(self.trace, "candidate_preflight", {
+                    "submission": submission, "tick": self.ticks, "candidate_id": candidate["id"],
+                    "cached": True, "result": cached_screen,
+                })
+                rejected_candidates.append(self._condense_candidate_rejection(candidate["id"], cached_screen))
+                continue
+            if (screen_budget > 0.0 and screened_uncached >= min_screened
+                    and (time.monotonic() - screen_started) >= screen_budget):
+                budget_screen = {
+                    "feasible": False,
+                    "rejection": {
+                        "rejected": "candidate_screening_budget_exceeded",
+                        "reason": (
+                            f"Candidate screening exceeded {screen_budget:.0f}s budget after {screened_uncached} "
+                            "uncached checks; submit fewer distinct candidates or isolate a simpler recovery move."
+                        ),
+                    },
+                }
+                for remaining_cand in plan["candidates"][index:]:
+                    rejected_candidates.append(
+                        self._condense_candidate_rejection(remaining_cand["id"], budget_screen)
+                    )
+                break
+            pending_before = set(pending)
             screen = self._screen_trajectory_candidate(candidate, submission, pending=pending)
+            screened_uncached += 1
             if screen.get("feasible") is True:
                 if index > 0:
                     self.trajectory_candidate_fallbacks += 1
                 return candidate, rejected_candidates, screen
+            rej_code = (
+                screen.get("rejection", {}).get("rejected")
+                if isinstance(screen.get("rejection"), dict)
+                else None
+            )
+            if (cache_key is not None and set(pending) == pending_before
+                    and rej_code not in ("stale_motion_preview", "wall_clock_budget", "candidate_screening_budget_exceeded")):
+                self._rejected_candidate_preflights[cache_key] = screen
             rejected_candidates.append(self._condense_candidate_rejection(candidate["id"], screen))
         if pending:
             publish = getattr(self.env, "publish_pending_candidate_confirmations", None)
@@ -1152,8 +1282,49 @@ class Episode:
                             message = f"Field {bad_key!r} is not allowed for kind={kind!r}."
                         details["recovery"] = f"Remove {bad_key!r} or use only fields allowed for kind={kind!r}."
                     elif sub.validator in ("required", "dependentRequired"):
-                        message = f"Invalid kind={kind!r}: {sub.message[:350]}"
-                        details["recovery"] = f"Supply the required fields for kind={kind!r} (or omit dependent optional fields)."
+                        trigger = []
+                        cond_nodes = []
+                        if isinstance(matched_branch.get("if"), dict):
+                            cond_nodes.append(matched_branch)
+                        if isinstance(matched_branch.get("allOf"), list):
+                            cond_nodes.extend(n for n in matched_branch["allOf"] if isinstance(n, dict) and isinstance(n.get("if"), dict))
+                        for node in cond_nodes:
+                            if_keys = [k for k in _extract_required_keys(node.get("if")) if k in inst]
+                            then_req = _extract_required_keys(node.get("then"))
+                            if if_keys and any(k not in inst for k in then_req):
+                                trigger.extend(k for k in if_keys if k not in trigger)
+                        if trigger:
+                            details["trigger_fields"] = trigger
+                            message = f"Invalid kind={kind!r}: {sub.message[:300]} (required when {', '.join(trigger)} is set)."
+                            details["recovery"] = (
+                                f"Supply the required field(s) alongside {', '.join(trigger)} "
+                                f"(e.g. pass explicit pose instead of relative_pose/grasp_center_pose), or omit {', '.join(trigger)}."
+                            )
+                        else:
+                            message = f"Invalid kind={kind!r}: {sub.message[:350]}"
+                            details["recovery"] = f"Supply the required fields for kind={kind!r} (or omit dependent optional fields)."
+                    elif sub.validator == "enum":
+                        bad_field = ".".join(map(str, sub.absolute_path)) if sub.absolute_path else None
+                        allowed = sub.validator_value if isinstance(sub.validator_value, list) else None
+                        if bad_field:
+                            details["invalid_field"] = bad_field
+                        if allowed is not None:
+                            details["allowed_values"] = allowed[:20]
+                            preview = ", ".join(map(str, allowed[:12])) + ("..." if len(allowed) > 12 else "")
+                            if bad_field:
+                                message = f"Invalid {bad_field!r}={sub.instance!r} for kind={kind!r}. Allowed: {preview}."
+                            else:
+                                message = f"Invalid value {sub.instance!r} for kind={kind!r}. Allowed: {preview}."
+                        else:
+                            message = f"Invalid kind={kind!r}: {sub.message[:350]}"
+                        branch_req = set(matched_branch.get("required") or ())
+                        if bad_field and bad_field not in branch_req:
+                            details["recovery"] = (
+                                f"Use one of the allowed {bad_field!r} values for kind={kind!r}, "
+                                f"or omit optional {bad_field!r} when targeting an articulated/non-listed object."
+                            )
+                        else:
+                            details["recovery"] = f"Use one of the allowed values for kind={kind!r}."
                     elif sub.validator == "oneOf" and isinstance(sub.schema, dict) and isinstance(sub.schema.get("oneOf"), list):
                         modes = [
                             _extract_required_keys(b)
@@ -1465,6 +1636,9 @@ class Episode:
                     "heavy_seconds": round(self.tick_heavy_seconds, 1),
                     "by_tool": dict(self.tick_heavy_by_tool),
                 }
+            base_drifts = self._articulated_base_drift(observation.state)
+            if base_drifts:
+                context["articulated_base_drift"] = base_drifts
             if self.spec.observation.get("navigation") and self.timed_ticks:
                 context["stage_budget"] = stage_budget(context, self.timed_ticks, self.policy.usage["api_calls"],
                                                        self.timing_seconds, self.last_action_kind)

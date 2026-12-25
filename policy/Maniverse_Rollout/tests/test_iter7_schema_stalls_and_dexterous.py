@@ -2,10 +2,14 @@
 dexterous contact gates/progress, cross-retry stall tracking, and zero-tick turn escalation."""
 from __future__ import annotations
 
+import io
 from pathlib import Path
 import tempfile
+from tempfile import TemporaryDirectory
 import time
 import unittest
+
+from jsonschema import Draft202012Validator
 
 from Maniverse_Rollout.harness import config
 from Maniverse_Rollout.harness.contracts import (
@@ -17,8 +21,9 @@ from Maniverse_Rollout.harness.contracts import (
     Tool,
 )
 from Maniverse_Rollout.harness.policies.prompts import operating_notes
-from Maniverse_Rollout.harness.runner import run_episode
+from Maniverse_Rollout.harness.runner import Episode, run_episode
 from Maniverse_Rollout.harness.runtime.progress import PhysicalProgress
+from Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
 from Maniverse_Rollout.harness.runtime.skills import load_skills
 from Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
 
@@ -538,6 +543,219 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertIn("placement_terminal_hand_collision", notes)
         self.assertIn("object_moved_during_pregrasp", notes)
         self.assertIn("Repeated object_slip on this held grip", notes)
+
+    def test_recovery_skips_articulated_pick_grasp_and_non_route_kinds(self):
+        q = RecoveryQueue()
+        # Articulated pick (test_lift=False) with grasp_contact_unconfirmed must NOT trigger rigid grasp recovery
+        q.observe(
+            [{"kind": "pick", "arm": "left_arm", "candidate_id": "c_art", "test_lift": False}],
+            {"interrupted": "grasp_contact_unconfirmed", "failed_stage": "compliant_close", "label": "box_unit"},
+            100, 300, {"c_art": {"label": "box_unit", "joint": "latch_a"}},
+        )
+        self.assertFalse(q.grasps)
+
+        # Articulated pick inferred from candidate["joint"] even without explicit test_lift=False
+        q.observe(
+            [{"kind": "pick", "arm": "left_arm", "candidate_id": "c_joint"}],
+            {"interrupted": "grasp_contact_unconfirmed", "failed_stage": "compliant_close", "label": "box_unit"},
+            300, 500, {"c_joint": {"label": "box_unit", "joint": "latch_b"}},
+        )
+        self.assertFalse(q.grasps)
+
+        # Rigid pick (no joint, test_lift not False) STILL registers grasp recovery
+        q.observe(
+            [{"kind": "pick", "arm": "left_arm", "candidate_id": "c_rigid"}],
+            {"interrupted": "grasp_contact_unconfirmed", "failed_stage": "compliant_close", "label": "bottle"},
+            500, 650, {"c_rigid": {"label": "bottle", "grasp_key": "left_arm/bottle/0"}},
+        )
+        self.assertIn("bottle", q.grasps)
+
+        # Non-route action kinds (hand, gripper, disengage, navigate) must NOT register route recovery
+        for non_route in (
+            {"kind": "hand", "arm": "left_arm", "preshape": "open"},
+            {"kind": "gripper", "arm": "left_arm", "opening": 0.85},
+            {"kind": "disengage", "arm": "left_arm", "label": "box_unit"},
+        ):
+            q2 = RecoveryQueue()
+            q2.observe([non_route], {"rejected": "scene_path_collision", "arm": "left_arm", "obstacle": "wall"}, 10, 10, {})
+            self.assertIsNone(q2.route, f"{non_route['kind']} should not register route recovery")
+
+        # Pose collision still registers route recovery normally
+        q3 = RecoveryQueue()
+        q3.observe(
+            [{"kind": "pose", "arm": "left_arm", "pose": [0.1, 0.2, 0.9, 1, 0, 0, 0]}],
+            {"rejected": "robot_scene_sweep_collision", "arm": "left_arm", "obstacle": "wall"},
+            10, 10, {},
+        )
+        self.assertIsNotNone(q3.route)
+
+    def test_candidate_screening_cache_and_wall_time_budget(self):
+        screen_calls = []
+
+        class SlowPreviewEnv:
+            def preview_trajectory_candidate(self, groups, *, max_ticks=None, pending=None):
+                act = groups[0]["actions"][0]
+                screen_calls.append(act.get("pose"))
+                if act.get("confirm_collision"):
+                    return {"native_tick": 0, "feasible": True, "screened": True, "motion_ticks": 10}
+                if act.get("pose") == [9, 9, 9, 1, 0, 0, 0]:
+                    if isinstance(pending, dict):
+                        pending["k1"] = True
+                    return {"native_tick": 0, "feasible": False, "screened": True,
+                            "rejection": {"rejected": "robot_scene_sweep_collision"}}
+                time.sleep(0.03)
+                return {"native_tick": 0, "feasible": False, "screened": True,
+                        "rejection": {"rejected": "no_ik_solution", "stage": "move"}}
+
+        with TemporaryDirectory() as tmp:
+            ep = Episode(SlowPreviewEnv(), None, {"max_ticks": 1000, "candidate_screening_max_seconds": 0.05},
+                         Path(tmp), time.monotonic() + 30)
+            ep.trace = io.StringIO()
+            bad_a = {"kind": "pose", "arm": "left_arm", "pose": [0.1, 0.0, 0.8, 1, 0, 0, 0]}
+            bad_b = {"kind": "pose", "arm": "left_arm", "pose": [0.2, 0.0, 0.8, 1, 0, 0, 0]}
+            bad_c = {"kind": "pose", "arm": "left_arm", "pose": [0.3, 0.0, 0.8, 1, 0, 0, 0]}
+            plan = {
+                "candidates": [
+                    {"id": "c1", "groups": [{"actions": [bad_a]}]},
+                    {"id": "c1_dup", "groups": [{"actions": [bad_a]}]},
+                    {"id": "c2", "groups": [{"actions": [bad_b]}]},
+                    {"id": "c3_skipped", "groups": [{"actions": [bad_c]}]},
+                ]
+            }
+            selected, rejected, _ = ep._select_trajectory_candidate(plan, submission=1)
+            self.assertIsNone(selected)
+            # c1 screened once, c1_dup served from cache (not re-screened!), c2 screened (2nd uncached -> >=0.06s >= 0.05s), c3 skipped by budget!
+            self.assertEqual(len(screen_calls), 2)
+            self.assertEqual([r["id"] for r in rejected], ["c1", "c1_dup", "c2", "c3_skipped"])
+            self.assertEqual(rejected[1]["rejected"], "no_ik_solution")
+            self.assertEqual(rejected[3]["rejected"], "candidate_screening_budget_exceeded")
+
+            # Same-tick confirm_collision=True bypasses rejected cache
+            confirm_plan = {"candidates": [{"id": "c_confirm", "groups": [{"actions": [{**bad_a, "confirm_collision": True}]}]}]}
+            selected2, _, _ = ep._select_trajectory_candidate(confirm_plan, submission=2)
+            self.assertIsNotNone(selected2)
+            self.assertEqual(selected2["id"], "c_confirm")
+
+            # Pending confirmation rejections are NOT cached
+            pend_act = {"kind": "pose", "arm": "left_arm", "pose": [9, 9, 9, 1, 0, 0, 0]}
+            before_n = len(screen_calls)
+            ep._select_trajectory_candidate({"candidates": [{"id": "p1", "groups": [{"actions": [pend_act]}]}]}, submission=3)
+            ep._select_trajectory_candidate({"candidates": [{"id": "p2", "groups": [{"actions": [pend_act]}]}]}, submission=4)
+            self.assertEqual(len(screen_calls) - before_n, 2)
+
+            # Tick reset clears rejected candidate cache
+            ep._reset_tick_planning_spend()
+            self.assertFalse(ep._rejected_candidate_preflights)
+
+    def test_schema_error_enum_and_conditional_required_diagnostics(self):
+        schema = {
+            "type": "object",
+            "oneOf": [
+                {
+                    "properties": {
+                        "kind": {"const": "gripper"},
+                        "arm": {"type": "string"},
+                        "opening": {"type": "number"},
+                        "contact_label": {"enum": ["item_a", "item_b"]},
+                    },
+                    "required": ["kind", "arm", "opening"],
+                },
+                {
+                    "properties": {
+                        "kind": {"const": "pose"},
+                        "arm": {"type": "string"},
+                        "pose": {"type": "array"},
+                        "grasp_center_pose": {"type": "array"},
+                        "expected_effect": {"type": "object"},
+                    },
+                    "required": ["kind", "arm"],
+                    "allOf": [
+                        {
+                            "if": {"required": ["expected_effect"]},
+                            "then": {"required": ["pose"]},
+                        }
+                    ],
+                },
+            ],
+        }
+        validator = Draft202012Validator(schema)
+
+        # Case 1: articulated label passed to gripper.contact_label (enum violation)
+        bad_gripper = {"kind": "gripper", "arm": "right_arm", "opening": 0.0, "contact_label": "cabinet_door"}
+        err1 = next(validator.iter_errors(bad_gripper))
+        msg1, det1 = Episode._explain_schema_error(err1, schema)
+        self.assertEqual(det1.get("invalid_field"), "contact_label")
+        self.assertIn("item_a", msg1)
+        self.assertIn("omit optional 'contact_label'", det1.get("recovery", ""))
+
+        # Case 2: expected_effect combined with grasp_center_pose (conditional if/then required 'pose')
+        bad_pose = {
+            "kind": "pose", "arm": "right_arm",
+            "grasp_center_pose": [0, 0, 1, 1, 0, 0, 0],
+            "expected_effect": {"target": "item_a"},
+        }
+        err2 = next(validator.iter_errors(bad_pose))
+        msg2, det2 = Episode._explain_schema_error(err2, schema)
+        self.assertEqual(det2.get("trigger_fields"), ["expected_effect"])
+        self.assertIn("required when expected_effect is set", msg2)
+        self.assertIn("explicit pose", det2.get("recovery", ""))
+
+    def test_unfixed_articulated_base_drift_detection_and_operating_notes(self):
+        with TemporaryDirectory() as tmp:
+            ep = Episode(object(), None, {"max_ticks": 1000}, Path(tmp), time.monotonic() + 30)
+            init_state = {
+                "scene_summary": {"portable_case": {"kind": "articulated", "pose": [0.0, -0.30, 0.90, 1, 0, 0, 0]}},
+                "tool_pose": {"left_arm": [0, 0, 1, 1, 0, 0, 0], "right_arm": [0, 0, 1, 1, 0, 0, 0]},
+            }
+            # Initial observation records baseline; no link op yet -> no drift alert
+            self.assertEqual(ep._articulated_base_drift(init_state), [])
+            # Record articulated pick (test_lift=False) by left_arm
+            ep.observe_execution(
+                [{"kind": "pick", "arm": "left_arm", "candidate_id": "c1", "test_lift": False}],
+                {"interrupted": "grasp_contact_unconfirmed", "label": "portable_case"},
+                0, 200,
+            )
+            # Object shifted +4.5 cm in +Y while right_arm is idle -> drift detected!
+            drifted_state = {
+                "scene_summary": {"portable_case": {"kind": "articulated", "pose": [0.0, -0.255, 0.90, 1, 0, 0, 0]}},
+                "tool_pose": {"left_arm": [0, 0, 1, 1, 0, 0, 0], "right_arm": [0, 0, 1, 1, 0, 0, 0]},
+                "active_contacts_summary": {"arm_contacts": {"left_arm": ["portable_case"]}, "held": {}},
+            }
+            drifts = ep._articulated_base_drift(drifted_state)
+            self.assertEqual(len(drifts), 1)
+            self.assertEqual(drifts[0]["label"], "portable_case")
+            self.assertAlmostEqual(drifts[0]["drift_m"], 0.045, places=3)
+            self.assertEqual(drifts[0]["idle_arms"], ["right_arm"])
+
+            # Once right_arm actively braces portable_case, alert suppresses
+            braced_state = {
+                **drifted_state,
+                "active_contacts_summary": {
+                    "arm_contacts": {"left_arm": ["portable_case"], "right_arm": ["portable_case"]},
+                    "held": {},
+                },
+            }
+            self.assertEqual(ep._articulated_base_drift(braced_state), [])
+
+            # Prompts emit bracing guidance, disengage/carry_label guidance, and propose_hand_grasp timeout guidance
+            move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "gripper", "disengage"]}, "contact_label": {"type": "string"}}})
+            phg_tool = Tool("propose_hand_grasp", "PHG", {"type": "object"})
+            notes = "\n".join(operating_notes({
+                "native_tick": 200,
+                "articulated_base_drift": drifts,
+                "rejected_moves_at_current_tick": [
+                    {"rejected": "disengage_requires_supported_object"},
+                    {"rejected": "measured_payload_requires_carry_label"},
+                ],
+                "planning_queries_at_current_tick": [
+                    {"tool": "propose_hand_grasp", "time_budget_exhausted": True},
+                ],
+            }, [move_tool, phg_tool]))
+            self.assertIn("Unfixed articulated object 'portable_case'", notes)
+            self.assertIn("Brace its main body/base with right_arm", notes)
+            self.assertIn("disengage applies only to a contacted/grasped", notes)
+            self.assertIn("measured_payload_requires_carry_label", notes)
+            self.assertIn("propose_hand_grasp hit its planning time budget", notes)
 
 
 if __name__ == "__main__":
