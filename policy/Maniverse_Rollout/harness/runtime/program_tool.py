@@ -35,9 +35,21 @@ ALWAYS_EXCLUDED_TOOLS = frozenset({
     "replay_previous_steps",
 })
 ACTION_TOOL_NAMES = frozenset({"move", "submit_trajectory"})
+HEAVY_PLANNING_TOOLS = frozenset({
+    "compute_grasp",
+    "compute_hand_grasp",
+    "propose_hand_grasp",
+    "propose_edge_grasp",
+    "assess_grasp",
+    "plan_pick_and_place",
+    "preview_motion",
+    "object_move_target",
+})
 
 DEFAULT_MAX_CALLS = 24
 DEFAULT_MAX_TIMEOUT_S = 120.0
+DEFAULT_MAX_HEAVY_TOOL_SECONDS = 25.0
+DEFAULT_MAX_HEAVY_TOOL_CALLS = 12
 MAX_SOURCE_CHARS = 32768
 MAX_STDOUT_CHARS = 8192
 MAX_ERROR_CHARS = 2000
@@ -71,6 +83,8 @@ class ProgramToolConfig:
     max_calls: int = DEFAULT_MAX_CALLS
     max_timeout_s: float = DEFAULT_MAX_TIMEOUT_S
     exclude_tools: tuple[str, ...] = ()
+    max_heavy_tool_seconds: float | None = DEFAULT_MAX_HEAVY_TOOL_SECONDS
+    max_heavy_tool_calls: int | None = DEFAULT_MAX_HEAVY_TOOL_CALLS
 
 
 def normalize_program_tool_config(raw: Any) -> ProgramToolConfig:
@@ -88,6 +102,8 @@ def normalize_program_tool_config(raw: Any) -> ProgramToolConfig:
     max_calls = raw.get("max_calls", DEFAULT_MAX_CALLS)
     max_timeout_s = raw.get("max_timeout_s", DEFAULT_MAX_TIMEOUT_S)
     exclude_tools = raw.get("exclude_tools", ())
+    raw_heavy_s = raw.get("max_heavy_tool_seconds", DEFAULT_MAX_HEAVY_TOOL_SECONDS)
+    raw_heavy_c = raw.get("max_heavy_tool_calls", DEFAULT_MAX_HEAVY_TOOL_CALLS)
     if type(enabled) is not bool:
         raise ValueError("program_tool.enabled must be boolean")
     if type(allow_actions) is not bool:
@@ -100,12 +116,26 @@ def normalize_program_tool_config(raw: Any) -> ProgramToolConfig:
         isinstance(name, str) and name.strip() for name in exclude_tools
     ):
         raise ValueError("program_tool.exclude_tools must be a sequence of nonempty tool names")
+    if raw_heavy_s is None:
+        max_heavy_s: float | None = None
+    elif type(raw_heavy_s) in (int, float) and math.isfinite(raw_heavy_s) and raw_heavy_s >= 0:
+        max_heavy_s = float(raw_heavy_s) if raw_heavy_s > 0 else None
+    else:
+        raise ValueError("program_tool.max_heavy_tool_seconds must be a nonnegative finite number or None")
+    if raw_heavy_c is None:
+        max_heavy_c: int | None = None
+    elif type(raw_heavy_c) is int and raw_heavy_c >= 0:
+        max_heavy_c = raw_heavy_c if raw_heavy_c > 0 else None
+    else:
+        raise ValueError("program_tool.max_heavy_tool_calls must be a nonnegative integer or None")
     return ProgramToolConfig(
         enabled=enabled,
         allow_actions=allow_actions,
         max_calls=max_calls,
         max_timeout_s=float(max_timeout_s),
         exclude_tools=tuple(dict.fromkeys(exclude_tools)),
+        max_heavy_tool_seconds=max_heavy_s,
+        max_heavy_tool_calls=max_heavy_c,
     )
 
 
@@ -138,6 +168,19 @@ def program_tool_declaration(
         if cfg.allow_actions
         else "Read/planning tools only (actions and termination are disallowed)."
     )
+    heavy_parts: list[str] = []
+    if cfg.max_heavy_tool_calls is not None:
+        heavy_parts.append(f"{cfg.max_heavy_tool_calls} heavy planning calls")
+    if cfg.max_heavy_tool_seconds is not None:
+        heavy_parts.append(f"{cfg.max_heavy_tool_seconds:g}s heavy planning time")
+    heavy_note = (
+        f" Heavy planning budget ({' / '.join(heavy_parts)}): break early once 1–2 feasible candidates "
+        "are found (avoid exhaustive grid sweeps); calls beyond the budget return "
+        "`{\"budget_exceeded\": True, \"reason\": \"program_planning_budget_exceeded\", ...}` "
+        "so you can immediately return already-found candidates."
+        if heavy_parts
+        else ""
+    )
     description = (
         "Run a short Python program in an isolated subprocess to chain dependent tool calls "
         "in one turn. Call permitted tools as tools.<name>(**kwargs), which returns the tool's "
@@ -145,9 +188,9 @@ def program_tool_declaration(
         f"Permitted tools: {allowed_summary}. {action_note} "
         "Pre-imported helpers: json, math, np (if numpy is installed). "
         "Use print() incrementally inside loops for concise stdout (so partial results survive if timeout_s is reached), "
-        "keep expensive grasp/IK planner loops small (stop once a feasible candidate is found), "
+        "break early once 1–2 feasible grasp/IK candidates are found (avoid exhaustive grid sweeps), "
         "and optionally assign a JSON-serializable value to `output`. "
-        f"Limits: max {cfg.max_calls} tool calls, max timeout {cfg.max_timeout_s:g}s. "
+        f"Limits: max {cfg.max_calls} tool calls, max timeout {cfg.max_timeout_s:g}s.{heavy_note} "
         "Submit execute_program alone."
     )
     schema = {
@@ -568,6 +611,12 @@ class ProgramRunner:
         stdout_truncated = False
         tool_calls: Counter[str] = Counter()
         total_tool_calls = 0
+        heavy_tool_calls = 0
+        heavy_tool_seconds = 0.0
+        heavy_budget_exceeded = False
+        heavy_exceeded_reason: str | None = None
+        heavy_short_circuited = 0
+        heavy_short_circuit_fuse = max(32, int(self.config.max_calls) * 2)
         last_result: Any = None
         output_value: Any = None
         status = "failed"
@@ -625,6 +674,8 @@ class ProgramRunner:
 
                 def handle_line(raw_line: bytes) -> None:
                     nonlocal stdout_len, stdout_truncated, total_tool_calls, last_result
+                    nonlocal heavy_tool_calls, heavy_tool_seconds, heavy_budget_exceeded
+                    nonlocal heavy_exceeded_reason, heavy_short_circuited
                     nonlocal output_value, status, error, stopped_reason, finished
                     if not raw_line.strip():
                         return
@@ -728,9 +779,64 @@ class ProgramRunner:
                         })
                         return
 
+                    is_heavy = tool_name in HEAVY_PLANNING_TOOLS
+                    if is_heavy:
+                        exceeded_reason: str | None = None
+                        if (
+                            self.config.max_heavy_tool_calls is not None
+                            and heavy_tool_calls >= self.config.max_heavy_tool_calls
+                        ):
+                            exceeded_reason = "heavy_tool_call_limit"
+                        elif (
+                            self.config.max_heavy_tool_seconds is not None
+                            and heavy_tool_seconds >= self.config.max_heavy_tool_seconds
+                        ):
+                            exceeded_reason = "heavy_tool_time_limit"
+                        if exceeded_reason is not None:
+                            heavy_budget_exceeded = True
+                            if heavy_exceeded_reason is None:
+                                heavy_exceeded_reason = exceeded_reason
+                            heavy_short_circuited += 1
+                            budget_payload = {
+                                "feasible": False,
+                                "budget_exceeded": True,
+                                "reason": "program_planning_budget_exceeded",
+                                "exceeded_reason": exceeded_reason,
+                                "tool": tool_name,
+                                "heavy_tool_calls": heavy_tool_calls,
+                                "max_heavy_tool_calls": self.config.max_heavy_tool_calls,
+                                "heavy_tool_seconds": round(heavy_tool_seconds, 3),
+                                "max_heavy_tool_seconds": self.config.max_heavy_tool_seconds,
+                                "hint": (
+                                    "Program heavy planning budget reached; stop looping and return "
+                                    "any feasible candidates already found."
+                                ),
+                            }
+                            if last_result is None:
+                                last_result = budget_payload
+                            if heavy_short_circuited > heavy_short_circuit_fuse:
+                                send_reply({
+                                    "type": "reply",
+                                    "id": call_id,
+                                    "ok": False,
+                                    "code": "program_planning_budget_exceeded",
+                                    "report": {**budget_payload, "rejected": "program_planning_budget_exceeded"},
+                                    "message": (
+                                        "Program repeatedly ignored budget_exceeded in a loop; "
+                                        "stopping to preserve partial results."
+                                    ),
+                                })
+                            else:
+                                send_reply({"type": "reply", "id": call_id, "ok": True, "result": budget_payload})
+                            return
+
+                    call_started = time.monotonic()
                     try:
                         result = self._host_call(tool_name, kwargs)
                     except RejectedAction as exc:
+                        if is_heavy:
+                            heavy_tool_calls += 1
+                            heavy_tool_seconds += max(0.0, time.monotonic() - call_started)
                         report = exc.report()
                         tool_calls[tool_name] += 1
                         total_tool_calls += 1
@@ -751,6 +857,10 @@ class ProgramRunner:
                             "message": f"{tool_name} rejected: {code}",
                         })
                         return
+
+                    if is_heavy:
+                        heavy_tool_calls += 1
+                        heavy_tool_seconds += max(0.0, time.monotonic() - call_started)
 
                     tool_calls[tool_name] += 1
                     total_tool_calls += 1
@@ -888,6 +998,19 @@ class ProgramRunner:
         }
         if stopped_reason is not None:
             receipt["stopped_reason"] = stopped_reason
+        if heavy_tool_calls > 0 or heavy_budget_exceeded:
+            budget_summary: dict[str, Any] = {
+                "heavy_tool_calls": heavy_tool_calls,
+                "max_heavy_tool_calls": self.config.max_heavy_tool_calls,
+                "heavy_tool_seconds": round(heavy_tool_seconds, 3),
+                "max_heavy_tool_seconds": self.config.max_heavy_tool_seconds,
+                "budget_exceeded": heavy_budget_exceeded,
+            }
+            if heavy_short_circuited:
+                budget_summary["short_circuited_calls"] = heavy_short_circuited
+            if heavy_exceeded_reason is not None:
+                budget_summary["exceeded_reason"] = heavy_exceeded_reason
+            receipt["planning_budget"] = budget_summary
         return receipt
 
 
@@ -921,7 +1044,10 @@ __all__ = [
     "ACTION_TOOL_NAMES",
     "ALWAYS_EXCLUDED_TOOLS",
     "DEFAULT_MAX_CALLS",
+    "DEFAULT_MAX_HEAVY_TOOL_CALLS",
+    "DEFAULT_MAX_HEAVY_TOOL_SECONDS",
     "DEFAULT_MAX_TIMEOUT_S",
+    "HEAVY_PLANNING_TOOLS",
     "MAX_ERROR_CHARS",
     "MAX_LAST_RESULT_BYTES",
     "MAX_OUTPUT_BYTES",

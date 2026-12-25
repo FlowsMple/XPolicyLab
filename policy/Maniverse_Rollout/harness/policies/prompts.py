@@ -193,7 +193,9 @@ def operating_notes(context, tools):
         notes.append(
             "Use execute_program to batch dependent read/planning queries in one turn via tools.<name>(**kwargs) "
             "and filter or compare candidates in Python (json, math, np are pre-imported).\n"
-            "Stop expensive grasp/IK loops early once a feasible candidate is found instead of exhausting every variation in one call.\n"
+            "Break out of expensive grasp/IK/planning loops as soon as 1–2 feasible candidates are found "
+            "(avoid exhaustive grid sweeps; if a heavy planning call returns `budget_exceeded=True`, "
+            "immediately return already-found candidates).\n"
             "Print concise findings incrementally inside loops (so partial results survive if timeout_s is reached) "
             "or assign a JSON-serializable `output`; failed calls raise ProgramToolError "
             "and remembered candidate_ids and cached measurements stay valid on the same tick."

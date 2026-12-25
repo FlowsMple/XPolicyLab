@@ -43,6 +43,7 @@ PROGRAM_TOOL_DEFAULTS = {
     "max_timeout_s": 120.0,
     "exclude_tools": [],
 }
+_PROGRAM_TOOL_OPTIONAL_KEYS = ("max_heavy_tool_seconds", "max_heavy_tool_calls")
 DEFAULTS = {
     "adapter": NATIVE,
     "options": {},
@@ -176,7 +177,8 @@ def validate(values):
             job["program_tool"] = {**PROGRAM_TOOL_DEFAULTS, "enabled": True, "exclude_tools": []}
     elif isinstance(program_tool, dict):
         pt_defaults = {**PROGRAM_TOOL_DEFAULTS, "exclude_tools": []}
-        pt_settings = pt_defaults | fields(program_tool, PROGRAM_TOOL_DEFAULTS, "program_tool")
+        allowed_pt = (*PROGRAM_TOOL_DEFAULTS, *_PROGRAM_TOOL_OPTIONAL_KEYS)
+        pt_settings = pt_defaults | fields(program_tool, allowed_pt, "program_tool")
         if type(pt_settings["enabled"]) is not bool:
             raise ValueError("program_tool.enabled must be boolean")
         if type(pt_settings["allow_actions"]) is not bool:
@@ -193,6 +195,16 @@ def validate(values):
         if len(set(exclude)) != len(exclude):
             raise ValueError("duplicate tool in program_tool.exclude_tools")
         pt_settings["exclude_tools"] = list(exclude)
+        if "max_heavy_tool_seconds" in pt_settings:
+            raw_hs = pt_settings["max_heavy_tool_seconds"]
+            if raw_hs is not None:
+                if type(raw_hs) not in (int, float) or not math.isfinite(raw_hs) or raw_hs < 0:
+                    raise ValueError("program_tool.max_heavy_tool_seconds must be a nonnegative finite number or None")
+                pt_settings["max_heavy_tool_seconds"] = float(raw_hs)
+        if "max_heavy_tool_calls" in pt_settings:
+            raw_hc = pt_settings["max_heavy_tool_calls"]
+            if raw_hc is not None and (type(raw_hc) is not int or raw_hc < 0):
+                raise ValueError("program_tool.max_heavy_tool_calls must be a nonnegative integer or None")
         job["program_tool"] = pt_settings
     else:
         raise ValueError("program_tool must be boolean or a configuration mapping")
