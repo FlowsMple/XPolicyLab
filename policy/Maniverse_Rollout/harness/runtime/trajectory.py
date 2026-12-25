@@ -850,7 +850,7 @@ MAX_TRAJECTORY_CANDIDATES = 6
 def trajectory_tool(spec, memory):
     solo = getattr(spec, "solo_action_schemas", ())
     commands = action_group_schema(spec.action.schema, 2 if spec.simultaneous_key else 1, solo)
-    commands["description"] = spec.action.description
+    commands["description"] = f"Action command(s) matching `{spec.action.name}`."
     if spec.simultaneous_key:
         commands["description"] += f" Up to two simultaneous commands with distinct {spec.simultaneous_key} values."
         if solo:

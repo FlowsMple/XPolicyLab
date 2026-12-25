@@ -11,6 +11,17 @@ _CAUSE_FIELDS = ("arm", "label", "link", "links", "other_arm", "other_link", "ob
 PUSH_ARC_STOPS = frozenset({"native_path_leaves_joint_arc", "planner_found_no_path", "trajectory_optimization_failed",
                             "push_prefix_insufficient_progress"})
 SOURCE_GRAVITY_METRICS = ("contact_line_nm", "jaw_axis_nm", "total_nm")
+_GRASP_PREREQUISITE_STATUSES = frozenset({
+    "await_safe_setdown",
+    "await_detachment",
+    "await_open_gripper",
+    "await_supported_recovery_choice",
+    "await_stable_transfer",
+    "await_wrist_clearance",
+})
+_GRASP_TERMINAL_REASONS = frozenset({
+    "target_out_of_arm_reach",
+})
 
 
 def source_gravity_metrics(row):
@@ -326,6 +337,15 @@ class RecoveryQueue:
                     self.grasps.pop(carried, None)
                     self.current.pop(("grasp", carried), None)
         if before < after:
+            if any(a.get("kind") == "navigate" for a in actions):
+                # Base locomotion changes the entire arm workspace; retire older
+                # arm-workspace recovery records. Any slip caused by this very
+                # navigation is freshly registered below.
+                self.route = None
+                self.current.pop(("route", None), None)
+                for stale_label in list(self.grasps):
+                    self.grasps.pop(stale_label, None)
+                    self.current.pop(("grasp", stale_label), None)
             # A clearance/disengagement can make a previously loaded push arm available.
             if self.route:
                 retry_actions = [a for a in active if a["arm"] == self.route["evidence"].get("arm")]
@@ -335,10 +355,27 @@ class RecoveryQueue:
                     self.route = None
                 elif retry_actions:
                     self.route["due"] = True
-            for item in self.grasps.values():
+            for item_label, item in list(self.grasps.items()):
+                last_status = item.get("last_status")
+                awaiting_prereq = last_status is None or last_status in _GRASP_PREREQUISITE_STATUSES
                 relevant = {item["arm"], *item.get("observed_arms", ())}
-                if any(a["arm"] in relevant or _object(a) == item["label"] for a in active) or label == item["label"]:
-                    item["due"] = True
+                targeted_self = label == item_label or any(_object(a) == item_label for a in active)
+                targeted_other = any(
+                    (_object(a) not in (None, item_label))
+                    or (a.get("carry_label") not in (None, item_label))
+                    for a in active
+                )
+                if not awaiting_prereq and not targeted_self and targeted_other:
+                    self.grasps.pop(item_label, None)
+                    self.current.pop(("grasp", item_label), None)
+                    continue
+                if awaiting_prereq:
+                    if any(a["arm"] in relevant for a in active) or targeted_self:
+                        item["due"] = True
+                else:
+                    blocked_arms = set(item.get("observed_arms", ()))
+                    if targeted_self or any(a["arm"] in blocked_arms for a in active):
+                        item["due"] = True
             pending = self.grasps.get(label)
             if (len(active) == 1 and pending and primary.get("arm") == pending["arm"]
                     and primary.get("label") == label):
@@ -420,23 +457,29 @@ class RecoveryQueue:
 
     def comparisons(self, compare, remaining_ticks):
         for kind, key, pending in [("route", None, self.route),
-                                   *(("grasp", label, item) for label, item in self.grasps.items())]:
+                                   *(("grasp", label, item) for label, item in list(self.grasps.items()))]:
             if not pending or not pending.get("due"):
                 continue
             pending["due"] = False
             result = compare(kind, pending, remaining_ticks=remaining_ticks)
             if not isinstance(result, dict):
                 result = {"status": "comparison_unavailable", "reason": "no_supported_recovery_query"}
+            retired = False
             if kind == "route":
                 pending["deferred"] = result.get("retry_after_state_change") is True
             else:
-                pending["observed_arms"] = sorted({*result.get("touching_arms", ()), *result.get("blocked_arms", {}),
-                                                  *(r["arm"] for r in result.get("options", ()) if r.get("arm"))})
+                pending["last_status"] = result.get("status")
+                pending["observed_arms"] = sorted({*result.get("touching_arms", ()), *result.get("blocked_arms", {})})
+                if result.get("status") == "unavailable" and result.get("reason") in _GRASP_TERMINAL_REASONS:
+                    self.grasps.pop(key, None)
+                    self.current.pop((kind, key), None)
+                    retired = True
             entry = {"kind": kind, "native_tick": self.tick, "failed_tick": pending["failed_tick"],
                      "cause": pending["evidence"], "comparison": result}
             if kind == "grasp":
                 entry.update(arm=pending["arm"], label=key, reason=pending["reason"])
                 if pending.get("goal_requires_refresh"):
                     entry["goal_requires_refresh"] = True
-            self.current[kind, key] = entry
+            if not retired:
+                self.current[kind, key] = entry
             yield entry

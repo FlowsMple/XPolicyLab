@@ -29,7 +29,7 @@ from .runtime.query_context import (
     planning_evidence, visible_plans, visible_rows,
 )
 from .runtime.recovery import RecoveryQueue, conditional_pickup_goals, grasp_query_origin
-from .runtime.skills import AGENT_INSTRUCTIONS, load_skills, skill_catalog, skill_for_prompt, skill_tool
+from .runtime.skills import AGENT_INSTRUCTIONS, applicable_skills, load_skills, skill_catalog, skill_for_prompt, skill_tool
 from .runtime.skill_updates import apply_skill_update, failure_evidence, update_skill_tool
 from .runtime.trajectory import (
     CHECKPOINT, checkpoint_verdict, evaluate_deterministic_gate, trajectory_tool, validate_groups,
@@ -153,6 +153,17 @@ def prepare_interface(environment, job, output, modes, skills):
         requested += [k for k in available if k not in modes]
     if spec.simultaneous_key and not callable(getattr(environment, "step_group", None)):
         raise ValueError("environment_declares_simultaneous_actions_without_step_group")
+    active_tool_names = {spec.action.name, *(k for k in requested if k in available)}
+    filtered_skills = applicable_skills(skills, spec, active_tool_names) if skills else skills
+    if skills and filtered_skills is not skills:
+        # Update read_skill / update_skill schemas to match applicable skills while keeping runtime lookup safe.
+        skills.clear()
+        skills.update(filtered_skills)
+        builtin = [
+            skill_tool(skills) if t.name == "read_skill"
+            else (update_skill_tool(skills) if t.name == "update_skill" else t)
+            for t in builtin
+        ]
     tools = [spec.action, *builtin, *(available[k] for k in requested if k in available)]
     program_cfg = normalize_program_tool_config(job.get("program_tool"))
     if program_cfg.enabled:

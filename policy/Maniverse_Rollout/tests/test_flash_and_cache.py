@@ -1121,6 +1121,42 @@ class TestIter3HarnessAndFlashUpgrades(unittest.TestCase):
         )
         self.assertTrue(before_home["passed"])
 
+    def test_applicable_skills_filters_inapplicable_capabilities(self):
+        from Maniverse_Rollout.harness.contracts import EnvironmentSpec, Tool
+        from Maniverse_Rollout.harness.runtime.skills import applicable_skills
+
+        skills = {
+            "dexterous-hand-manipulation": {"name": "dexterous-hand-manipulation", "description": "hand", "text": "x"},
+            "navigate-and-dock": {"name": "navigate-and-dock", "description": "nav", "text": "x"},
+            "use-reference-demonstration": {"name": "use-reference-demonstration", "description": "vid", "text": "x"},
+            "operate-articulated-link": {"name": "operate-articulated-link", "description": "art", "text": "x"},
+            "verify-grasp-and-transfer": {"name": "verify-grasp-and-transfer", "description": "grasp", "text": "x"},
+        }
+        jaw_mobile = EnvironmentSpec(
+            "goal", {},
+            Tool("move", "", {"properties": {"kind": {"enum": ["pick", "place", "pose", "gripper", "navigate", "articulate"]}}}),
+            (), True, "goal", "arm",
+        )
+        out1 = applicable_skills(skills, jaw_mobile, {"move", "plan_navigation"})
+        self.assertNotIn("dexterous-hand-manipulation", out1)
+        self.assertNotIn("use-reference-demonstration", out1)
+        self.assertIn("navigate-and-dock", out1)
+        self.assertIn("operate-articulated-link", out1)
+        self.assertIn("verify-grasp-and-transfer", out1)
+
+        hand_fixed = EnvironmentSpec(
+            "goal", {},
+            Tool("move", "", {"properties": {"kind": {"enum": ["pick", "place", "pose", "hand"]}}}),
+            (), True, "goal", "arm",
+        )
+        out2 = applicable_skills(skills, hand_fixed, {"move", "propose_hand_grasp"})
+        self.assertIn("dexterous-hand-manipulation", out2)
+        self.assertNotIn("navigate-and-dock", out2)
+        self.assertNotIn("operate-articulated-link", out2)
+
+        bare = EnvironmentSpec("goal", {}, Tool("advance", "", {}), (), True, "goal", None)
+        self.assertEqual(set(applicable_skills(skills, bare, {"advance"})), set(skills))
+
 
 if __name__ == "__main__":
     unittest.main()

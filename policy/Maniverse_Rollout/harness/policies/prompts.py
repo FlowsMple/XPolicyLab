@@ -22,22 +22,14 @@ A preview covers only its checked stages. After motion, verify the effect needed
 For a pickup, compare hand and object motion in the same frame. For a whole assembly, check that its
 parts follow together. Before a handover release, check receiver load. For placement, check support
 before opening and stability after release and withdrawal. Preserve independently supported objects.
-When the robot has a shared lift platform, do not raise the platform unless necessary; lift and raise
-objects using the robotic arm joints while keeping the platform height unchanged, and only raise the
-platform when arm reach alone cannot reach the target height or a bimanual co-lift requires it.
 
-Batch independent read queries on one observation. One enabled memory update about observed facts may
-accompany them. Wait for results before dependent queries. Submit a motion, submit_trajectory, a skill
-revision or end_attempt alone. In a trajectory group use at most one command per arm and respect
-single-action restrictions. Chain multiple groups (up to 8) when later actions can be specified now:
-for two groups give the first an observable expectation for the automatic review or attach a
-fail-closed deterministic gate; for three or more groups attach a deterministic gate on every
-non-final group (e.g. pick -> place, or approach -> grasp -> close -> lift -> transport -> place ->
-release -> retreat) to continue without an extra checkpoint call when all checked measurements confirm.
-When multiple candidate routes or grasps exist, pass ordered fallback plans via
-submit_trajectory(candidates=[...]) to screen dry-run and immediately execute the first feasible plan
-in the same turn instead of calling preview_motion and copy-pasting on a later turn. If a later action
-needs a new measurement or candidate ID, submit one group.
+Batch independent read queries on one observation (optionally with one memory update about observed
+facts); wait for results before dependent queries. Submit a motion, submit_trajectory, a skill revision
+or end_attempt alone. In a trajectory group use at most one command per arm and respect single-action
+restrictions. Chain up to 8 groups when later actions need no fresh measurement/candidate_id: use an
+observable expectation (2 groups) or a fail-closed deterministic gate on every non-final group (2–8
+groups). Use submit_trajectory(candidates=[...]) to dry-run and execute the first feasible fallback
+in one turn.
 
 A candidate_id is valid at its observation tick. After motion, refresh a particular grasp using its
 grasp_key when supported and use the new candidate_id. Reuse measurements on an unchanged tick.
@@ -191,14 +183,9 @@ def operating_notes(context, tools):
     notes = []
     if "execute_program" in by_name:
         notes.append(
-            "Use execute_program to batch dependent read/planning queries in one turn via tools.<name>(**kwargs) "
-            "and filter or compare candidates in Python (json, math, np are pre-imported).\n"
-            "Break out of expensive grasp/IK/planning loops as soon as 1–2 feasible candidates are found "
-            "(avoid exhaustive grid sweeps; if a heavy planning call returns `budget_exceeded=True`, "
-            "immediately return already-found candidates).\n"
-            "Print concise findings incrementally inside loops (so partial results survive if timeout_s is reached) "
-            "or assign a JSON-serializable `output`; failed calls raise ProgramToolError "
-            "and remembered candidate_ids and cached measurements stay valid on the same tick."
+            "Batch dependent read/planning queries in execute_program via tools.<name>(**kwargs); break out of "
+            "grasp/IK loops once 1–2 feasible candidates are found (if `budget_exceeded=True`, return found "
+            "candidates immediately) and print concise incremental findings so partial results survive timeouts."
         )
     obs_reward_status = (
         context.get("observation", {}).get("reward_status")
@@ -207,20 +194,14 @@ def operating_notes(context, tools):
     )
     if context.get("reward_spec") or isinstance(obs_reward_status, dict):
         notes.append(
-            "Upstream evaluator details are exposed directly: use `reward_spec` (exact task.py stage order, "
-            "joint/pose thresholds, target bay/recess assignments, and forbidden query/forbid rules) together with "
-            "live `observation.reward_status` (`completed_check_stages`/`total_check_stages` and per-condition "
-            "`passed` flags for `current_stage`). Satisfy every condition of the current stage before moving on. "
-            "If `observation.reward_status.env_failed` is true (an irreversible forbid/query constraint was tripped), "
-            "stop retrying and immediately call `end_attempt(outcome='blocked')` citing the breached constraint."
+            "Use `reward_spec` (stage order, thresholds, forbid rules) with live `observation.reward_status` "
+            "(per-condition `passed` flags for `current_stage`). Satisfy the current stage before advancing; "
+            "if `env_failed` is true, immediately call `end_attempt(outcome='blocked')` citing the breached rule."
         )
     if "plan_pick_and_place" in by_name:
         notes.append(
-            "For rigid pick-and-place, prefer plan_pick_and_place (batched in parallel for multiple objects "
-            "on the same tick, or inside execute_program when enabled) over manual multi-turn "
-            "propose_placement/propose_edge_grasp/assess_grasp/preview_motion guessing. Submit its returned "
-            "ready_submit_trajectory directly in one submit_trajectory call instead of splitting one rigid "
-            "pick-and-place across separate move turns."
+            "For rigid pick-and-place, prefer plan_pick_and_place (batched or inside execute_program) and submit "
+            "its ready_submit_trajectory directly rather than splitting across manual move turns."
         )
     if "propose_support_motion" in by_name:
         notes.append("When a thin object lies flush or direct grasps are blocked, use propose_support_motion. "
@@ -264,21 +245,13 @@ def operating_notes(context, tools):
         .get("properties", {})
     )
     if "gate" in traj_group_props and move and (kinds & {"pick", "place", "pose", "gripper", "disengage"}):
-        cand_hint = (
-            " When choosing among 2–6 alternative routes or grasps, prefer submit_trajectory(candidates=[...]) "
-            "to screen dry-run and immediately execute the first feasible plan in one turn rather than calling "
-            "preview_motion and copy-pasting into submit_trajectory on the next turn."
-            if "candidates" in traj_props else ""
+        cand_hint = " Prefer submit_trajectory(candidates=[...]) to dry-run and execute 2–6 fallback plans in one turn." if "candidates" in traj_props else ""
+        notes.append(
+            "For routine multi-group chains needing no fresh candidate_id, attach a fail-closed gate on groups[0] "
+            "(and every non-final group: require_arrived, require_holding, require_two_jaw_contact, "
+            "require_independent_lift, require_supported) to skip checkpoint calls; set on_fail='checkpoint' "
+            "only when visual review is needed." + cand_hint
         )
-        notes.append("For routine multi-group transitions whose later groups need no fresh candidate_id "
-                     "(such as pick -> place with placement_id/object_pose, gripper close -> peer release, "
-                     "or full gated approach -> grasp -> close -> lift -> pre-place -> place -> release -> retreat), "
-                     "attach a fail-closed gate on groups[0] (and every non-final group for 3–8 groups: "
-                     "require_arrived, require_holding/require_holding_arm, require_two_jaw_contact, "
-                     "require_independent_lift, require_supported, max_position_error_m, max_orientation_error_deg) "
-                     "to skip routine checkpoint calls and avoid splitting a single rigid pick-and-place into "
-                     "separate move turns; set on_fail='checkpoint' only if visual review is needed when the gate fails."
-                     + cand_hint)
     move_props = move.schema.get("properties", {}) if move and isinstance(move.schema, dict) else {}
     if "gripper" in kinds and "contact_label" in move_props and "hand" not in kinds:
         notes.append(
@@ -290,11 +263,10 @@ def operating_notes(context, tools):
         or "lift_position_m" in move_props
     )
     if shared_lift:
-        notes.append("Do not raise the shared lift platform (decreasing lift_position_m / left_joint) "
-                     "unless necessary; lift objects with the robotic arm joints while keeping the "
-                     "platform at its current height (pass the current body_joint_state as lift_position_m "
-                     "when supported). Only raise the platform when arm reach alone cannot reach the target "
-                     "height or a bimanual co-lift requires the shared lift.")
+        notes.append(
+            "Keep the shared lift platform height unchanged (pass current body_joint_state as lift_position_m "
+            "when supported); raise it only when arm reach alone cannot reach the target height or a bimanual co-lift requires it."
+        )
     if "inspect_reference_video" in by_name:
         reference = context.get("observation_spec", {}).get("reference_video", {})
         goal = reference.get("reference_instruction")
