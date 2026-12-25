@@ -217,11 +217,23 @@ def operating_notes(context, tools):
             "(per-condition `passed` flags for `current_stage`). Satisfy the current stage before advancing; "
             "if `env_failed` is true, immediately call `end_attempt(outcome='blocked')` citing the breached rule."
         )
-    if "plan_pick_and_place" in by_name:
-        notes.append(
-            "For rigid pick-and-place, prefer plan_pick_and_place (batched or inside execute_program) and submit "
-            "its ready_submit_trajectory directly rather than splitting across manual move turns."
-        )
+    repeated_empty = context.get("repeated_empty_proposals")
+    repeated_empty_tools = {
+        row.get("tool") for row in repeated_empty if isinstance(row, dict)
+    } if isinstance(repeated_empty, list) else set()
+    if "plan_pick_and_place" in by_name and "plan_pick_and_place" not in repeated_empty_tools:
+        if "hand" in kinds:
+            notes.append(
+                "For dexterous rigid pick-and-place, try at most one plan_pick_and_place probe (do not batch multiple "
+                "calls in one turn); if it returns feasible=False or time_budget_exhausted, switch directly to "
+                "propose_hand_grasp/compute_hand_grasp + propose_placement."
+            )
+        else:
+            notes.append(
+                "For rigid pick-and-place, try one plan_pick_and_place probe first (avoid batching multiple "
+                "plan_pick_and_place calls in one turn); submit ready_submit_trajectory if feasible, or fall back "
+                "directly to targeted pick + place if it returns feasible=False or time_budget_exhausted."
+            )
     if "propose_support_motion" in by_name:
         notes.append("When a thin object lies flush or direct grasps are blocked, use propose_support_motion. "
                      "Check the predicted contact, exposed edge, wrist clearance and retreat before a short probe. "
@@ -407,6 +419,12 @@ def operating_notes(context, tools):
             "against its vertical side face via a screened pose(contact_label=...) move, or keep any open hinged "
             "handle/lever unlatched to tilt/lift it with one arm and clamp its exposed thickness with the other."
         )
+    if "carried_object_path_obstructed" in rejected:
+        notes.append(
+            "carried_object_path_obstructed: the held object's swept volume collides along the planned path. "
+            "Lift higher into open workspace clear of nearby surfaces and robot torso/crossbar (or add via_poses "
+            "around the obstacle) before rotating or translating."
+        )
     if "scene_collision_geometry_missing" in rejected:
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "
                      "depend on it, end_attempt with outcome=blocked and give the obstacle and motion stage.")
@@ -522,6 +540,18 @@ def operating_notes(context, tools):
                     f"(delta={delta} m) from its initial pose during link actuation. Re-query candidates at its "
                     "current pose and avoid pushing along the drift direction."
                 )
+    if isinstance(repeated_empty, list) and repeated_empty:
+        targeted = "compute_hand_grasp" if "hand" in kinds else "compute_grasp/assess_grasp"
+        for row in repeated_empty[:2]:
+            if not isinstance(row, dict) or not row.get("tool"):
+                continue
+            target_desc = f" on {row['label']!r}" if row.get("label") else ""
+            notes.append(
+                f"{row['tool']}{target_desc} returned empty or timed out {row.get('empty_or_timeout_calls', 2)} times. "
+                f"Stop repeating broad {row['tool']} queries at this pose; pivot strategy (slide/overhang a flat "
+                f"object via closed-jaw lateral push, use an open hinged handle/lever, swap arms/standoff, or screen "
+                f"a targeted pose via {targeted})."
+            )
     return list(dict.fromkeys(notes))
 
 

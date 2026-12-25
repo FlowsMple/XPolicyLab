@@ -283,6 +283,7 @@ class Episode:
         self._rejected_candidate_preflights = {}
         self._articulated_initial_pos = {}
         self._articulated_link_ops = {}
+        self._empty_proposal_streak = {}
 
     def _reset_tick_planning_spend(self):
         self.tick_heavy_calls = 0
@@ -482,6 +483,7 @@ class Episode:
         if self.query_cache is not None:
             self.query_cache.clear()
         self.placement_previews.clear()
+        self._empty_proposal_streak.clear()
         self._reset_tick_planning_spend()
         verification = dict(res.get("prefix_verification") or {})
         if verification.get("status") != "failed":
@@ -888,6 +890,8 @@ class Episode:
         if self.query_cache is not None:
             self.query_cache.clear()
         self.placement_previews.clear()
+        if any(isinstance(a, dict) and a.get("kind") == "navigate" for a in actions):
+            self._empty_proposal_streak.clear()
         self._reset_tick_planning_spend()
         return result.execution
 
@@ -1389,6 +1393,20 @@ class Episode:
     def _record_read_side_effects(self, name, args, result, serialized, request, call_index, *, batch=False, origin=None):
         model_result = result
         if name in self._active_read_names and isinstance(result, dict) and name != READ_QUERY_RESULT.name:
+            if name in ("propose_edge_grasp", "propose_grasp", "propose_hand_grasp", "plan_pick_and_place", "propose_functional_transfer"):
+                prop_label = args.get("label") if isinstance(args, dict) and isinstance(args.get("label"), str) else None
+                has_cands = bool(
+                    result.get("candidates")
+                    or result.get("options")
+                    or result.get("partial_candidates")
+                    or result.get("pickup_only_candidates")
+                    or result.get("feasible") is True
+                )
+                pkey = (name, prop_label)
+                if has_cands and not result.get("time_budget_exhausted"):
+                    self._empty_proposal_streak.pop(pkey, None)
+                elif not has_cands or result.get("time_budget_exhausted") is True:
+                    self._empty_proposal_streak[pkey] = self._empty_proposal_streak.get(pkey, 0) + 1
             if name == "inspect_geometry":
                 self.remember_joint_inventory(args, result, self.ticks)
             if name in ("propose_grasp", "propose_edge_grasp", "propose_hand_grasp", "compute_grasp", "compute_hand_grasp", "propose_functional_transfer", "propose_handover", "plan_pick_and_place"):
@@ -1644,6 +1662,13 @@ class Episode:
             base_drifts = self._articulated_base_drift(observation.state)
             if base_drifts:
                 context["articulated_base_drift"] = base_drifts
+            repeated_empty = [
+                {"tool": t_name, "label": t_label, "empty_or_timeout_calls": cnt}
+                for (t_name, t_label), cnt in sorted(self._empty_proposal_streak.items(), key=lambda kv: -kv[1])
+                if cnt >= 2
+            ]
+            if repeated_empty:
+                context["repeated_empty_proposals"] = repeated_empty[:4]
             if self.spec.observation.get("navigation") and self.timed_ticks:
                 context["stage_budget"] = stage_budget(context, self.timed_ticks, self.policy.usage["api_calls"],
                                                        self.timing_seconds, self.last_action_kind)

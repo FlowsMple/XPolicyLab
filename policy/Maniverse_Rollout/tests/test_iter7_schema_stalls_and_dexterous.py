@@ -882,6 +882,47 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         }, [move_tool]))
         self.assertIn("swap to the opposite idle arm", notes)
 
+    def test_round8_repeated_empty_proposals_tracking_and_carried_path_note(self):
+        with TemporaryDirectory() as tmp:
+            ep = Episode(object(), None, {"max_ticks": 1000}, Path(tmp), time.monotonic() + 30)
+            ep._active_read_names = {"propose_edge_grasp", "plan_pick_and_place"}
+            # Two empty/timed-out propose_edge_grasp calls increment streak to 2
+            ep._record_read_side_effects(
+                "propose_edge_grasp", {"label": "flat_unit", "arm": "left_arm"},
+                {"candidates": [], "time_budget_exhausted": True}, "{}", request=1, call_index=0,
+            )
+            self.assertEqual(ep._empty_proposal_streak.get(("propose_edge_grasp", "flat_unit")), 1)
+            ep._record_read_side_effects(
+                "propose_edge_grasp", {"label": "flat_unit", "arm": "right_arm"},
+                {"candidates": []}, "{}", request=2, call_index=0,
+            )
+            self.assertEqual(ep._empty_proposal_streak.get(("propose_edge_grasp", "flat_unit")), 2)
+
+            # Successful non-timed-out result clears the streak for that (tool, label)
+            ep._record_read_side_effects(
+                "propose_edge_grasp", {"label": "flat_unit", "arm": "right_arm"},
+                {"candidates": [{"candidate_id": "c1", "grasp_key": "k1"}]}, "{}", request=3, call_index=0,
+            )
+            self.assertNotIn(("propose_edge_grasp", "flat_unit"), ep._empty_proposal_streak)
+
+            # plan_pick_and_place failures suppress the default "try one plan_pick_and_place" note and emit pivot note
+            move_hand = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "hand", "pick", "place"]}}})
+            pnp = Tool("plan_pick_and_place", "PnP", {"type": "object"})
+            notes_fresh = "\n".join(operating_notes({"native_tick": 0}, [move_hand, pnp]))
+            self.assertIn("try at most one plan_pick_and_place probe", notes_fresh)
+
+            notes_repeated = "\n".join(operating_notes({
+                "native_tick": 50,
+                "repeated_empty_proposals": [
+                    {"tool": "plan_pick_and_place", "label": "small_box", "empty_or_timeout_calls": 2},
+                ],
+                "rejected_moves_at_current_tick": [{"rejected": "carried_object_path_obstructed"}],
+            }, [move_hand, pnp]))
+            self.assertNotIn("try at most one plan_pick_and_place probe", notes_repeated)
+            self.assertIn("plan_pick_and_place on 'small_box' returned empty or timed out 2 times", notes_repeated)
+            self.assertIn("compute_hand_grasp", notes_repeated)
+            self.assertIn("carried_object_path_obstructed", notes_repeated)
+
 
 if __name__ == "__main__":
     unittest.main()
