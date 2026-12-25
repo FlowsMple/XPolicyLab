@@ -17,7 +17,7 @@ description: 多指灵巧手（如 tianji_wujihand2）的抓取、捏取、包�
 
 灵巧手支持 10 种协同预塑形：`open`、`relaxed_open`、`power_wrap`、`precision_pinch`、`tripod_pinch`、`lateral_pinch`、`hook`、`scoop`、`point`、`flat_palm`。不同任务必须匹配对应的手型：
 
-- **细小/薄片/低矮物体（高度 ≤ 3.2 cm，如浅碟、卡片、笔、勺、薄盖）**：优先 `precision_pinch`（拇指+食指对指捏合，无名指与小指自动收拢以避开桌面）或 `lateral_pinch`；直接调用 `propose_hand_grasp(strategy="auto")` 或 `strategy="precision_pinch"` 后用 `move(kind="pick", candidate_id=...)`。
+- **细小/薄片/低矮物体（高度 ≤ 3.2 cm，如浅碟、卡片、笔、勺、薄盖）与密集托盘小件**：优先 `precision_pinch`（拇指+食指对指捏合，无名指与小指自动收拢以避开桌面或邻件）或 `lateral_pinch`；直接调用 `propose_hand_grasp(strategy="auto")` 或 `strategy="precision_pinch"` 后用 `move(kind="pick", candidate_id=...)`。当多个小件紧密排列在托盘/台面时，**优先先取最外侧或周边最开阔的物体**，采用俯视 `precision_pinch` 且使捏合轴对齐开阔间隙（避免在邻件间使用宽张的 `power_wrap`/`tripod_pinch` 扫撞邻件）；若 `compliant_close` 报 `scene_path_collision` 撞及相邻物体，立即将捏合轴旋转 90° 对准空隙，或先取走该阻挡邻件腾出净空，不要原地重复宽抓。
 - **紧贴桌面的超薄物体（无法直接捏起）**：使用外源灵巧操作（Extrinsic Dexterity）——调用 `propose_hand_grasp(strategy="scoop")`，用 `move(kind="touch", candidate_id=...)` 贴靠物体侧缘，小步拖滑至台面边缘或靠住稳定参照物后再换 `precision_pinch` / `lateral_pinch` 捏起。切忌手掌平拍或盲目向下压桌。
 - **宽口径中空容器（碗、盘、大口杯，宽度接近或大于手掌张距）**：不要试图从两侧横跨整个容器。调用 `propose_hand_grasp(strategy="rim_pinch")`（或 `strategy="auto"` 自动触发），用 `precision_pinch` / `tripod_pinch` 从近侧器沿内外对夹并试提。
 - **中大型柱体/盒体（水瓶、罐、杯身、纸盒、工具柄）**：调用 `propose_hand_grasp(strategy="power_wrap")` 或 `strategy="tripod_pinch"`，侧向或斜向接近使掌心朝向物体质心，再包络闭合。

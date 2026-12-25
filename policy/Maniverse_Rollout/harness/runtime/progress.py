@@ -536,6 +536,10 @@ class PhysicalProgress:
                     elif kind == "pose" and ticks:
                         for k in [k for k in self._stalls if k[1] == arm and k[0] in ("hand", "disengage")]:
                             self._stalls.pop(k, None)
+                        for pk in [pk for pk in self._persistent_streaks
+                                   if pk[0] == "pose" and pk[1] == arm
+                                   and "object_slip" not in self._persistent_streaks[pk].get("reasons", ())]:
+                            self._persistent_streaks.pop(pk, None)
             return
         kind = _name(primary.get("kind"))
         arm = _name(primary.get("arm"))
@@ -550,7 +554,7 @@ class PhysicalProgress:
         old = self._stalls.get(sig)
         reasons = list(old["reasons"]) if old else []
         attempts = (old["attempts"] + 1) if old else 1
-        if kind in _PERSISTENT_STALL_KINDS or (kind == "pose" and code == "object_slip"):
+        if kind in _PERSISTENT_STALL_KINDS or (kind == "pose" and code in ("object_slip", "arrival_mismatch")):
             pkey = (kind, arm, label)
             p_old = self._persistent_streaks.get(pkey)
             p_reasons = list(p_old["reasons"]) if p_old else []
@@ -586,6 +590,8 @@ class PhysicalProgress:
         stage = _name(report.get("failed_stage")) or _name(rejection.get("stage")) or _name(report.get("stage"))
         if stage:
             entry["failed_stage"] = stage
+        if kind == "pose" and code == "arrival_mismatch" and _number(report.get("position_error_m")):
+            entry["last_position_error_m"] = round(float(report["position_error_m"]), 4)
         if kind == "articulate":
             before = report.get("initial", report.get("joint_initial"))
             after = report.get("position", report.get("joint_observed"))
@@ -718,6 +724,13 @@ class PhysicalProgress:
                     "Repeated object_slip while carrying or rotating this object. Stop attempting large in-air "
                     "rotations with this grip; set the object down gently (or onto its side on open support), "
                     "release, and regrasp a balanced body/rim site or switch arms."
+                )
+            elif row["kind"] == "pose" and row.get("last_reason") == "arrival_mismatch":
+                item["recovery"] = (
+                    "Repeated arrival_mismatch on pose moves. Check position_error_m and contacts: if the wrist "
+                    "settled within ~5–15 mm (payload gravity sag or compliant contact), proceed directly to the "
+                    "next action instead of retrying the same pose; otherwise clear contact or choose a less "
+                    "constrained waypoint/arm."
                 )
             else:
                 item["recovery"] = (

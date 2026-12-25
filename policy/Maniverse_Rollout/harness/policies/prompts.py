@@ -146,15 +146,26 @@ def proposal_notes(name, result, tools, kinds):
                 yield ("plan_pick_and_place cannot screen full support geometry on this container/articulated support. "
                        "Use explicit goal_object_pose via propose_placement or direct pick + place/pose actions "
                        "instead of repeating plan_pick_and_place on the same support.")
-            g_rej = result.get("grasp_rejections")
-            pregrasp_no_ik = isinstance(g_rej, dict) and any(
-                isinstance(v, dict) and any("pregrasp/no_ik_solution" in str(k) for k in v)
-                for v in g_rej.values()
-            )
-            if pregrasp_no_ik or result.get("time_budget_exhausted"):
-                yield ("plan_pick_and_place hit pregrasp IK limits or its planning time budget. "
-                       "Inspect best_partial_progress and stage rejections; try an explicit arm or smaller "
-                       "approach_m/lift_m via assess_grasp or propose_edge_grasp, or consider a handover "
+            def _has_no_ik(mapping):
+                if not isinstance(mapping, dict):
+                    return False
+                for k, v in mapping.items():
+                    if "no_ik_solution" in str(k):
+                        return True
+                    if isinstance(v, dict) and any("no_ik_solution" in str(sk) for sk in v):
+                        return True
+                return False
+
+            no_ik = any(_has_no_ik(result.get(f)) for f in ("grasp_rejections", "transport_rejections", "place_rejections"))
+            if no_ik or result.get("time_budget_exhausted"):
+                fallback_tools = (
+                    "propose_hand_grasp/compute_hand_grasp + propose_placement"
+                    if "hand" in kinds else
+                    "assess_grasp or propose_edge_grasp"
+                )
+                yield ("plan_pick_and_place hit pregrasp IK or delivery IK limits or its planning time budget. "
+                       f"Inspect best_partial_progress and stage rejections; try an explicit arm or smaller "
+                       f"approach_m/lift_m via {fallback_tools}, or consider a handover/different arm "
                        "instead of repeating the same broad query.")
     if name in (
         "propose_hand_grasp", "propose_edge_grasp", "propose_grasp",
@@ -304,11 +315,24 @@ def operating_notes(context, tools):
             "keep the link supported or re-grip from a closer/higher contact point (or assist with the other arm) "
             "rather than releasing under gravity, then continue the remaining arc."
         )
-    if "hand" in kinds and last_group.get("reason") == "arrival_mismatch":
+    if last_group.get("reason") == "arrival_mismatch":
+        if "hand" in kinds:
+            notes.append(
+                "If a dexterous approach stopped within a few millimeters due to compliant settling, check hand_state "
+                "and active_contacts_summary: if fingers already straddle or contact the target, close with "
+                "kind=hand(contact_label=...) or articulate directly instead of restarting pick from scratch."
+            )
+        else:
+            notes.append(
+                "arrival_mismatch: check measured position_error_m and active contacts. If a loaded carry pose "
+                "settled within ~5–15 mm due to payload gravity sag (with small orientation error), proceed directly "
+                "to the next step (e.g. place/release/next waypoint) instead of repeatedly retrying the identical pose."
+            )
+    if "hand" in kinds and last_group.get("reason") == "scene_path_collision":
         notes.append(
-            "If a dexterous approach stopped within a few millimeters due to compliant settling, check hand_state "
-            "and active_contacts_summary: if fingers already straddle or contact the target, close with "
-            "kind=hand(contact_label=...) or articulate directly instead of restarting pick from scratch."
+            "Dexterous scene_path_collision near clustered items: avoid wide power_wrap/tripod_pinch sweeps between "
+            "closely spaced neighbors. Switch to top-down precision_pinch aligned along the open gap axis, or pick "
+            "the most exposed outer neighbor first to open clearance."
         )
     rejected = [last_group.get("reason")]
     for result in [*rejected_moves, *(result for _, result in receipts)]:
@@ -376,6 +400,13 @@ def operating_notes(context, tools):
             "contact_mode='push'). Switch to grasp/clamp mode (omit contact_mode='push'), compute_grasp/assess_grasp "
             "on an edge/handle, or a screened closed-jaw raw pose push against the link's outer face."
         )
+    if "support_motion_requires_rigid_target" in rejected:
+        notes.append(
+            "support_motion_requires_rigid_target: propose_support_motion only supports rigid objects. To slide or "
+            "overhang a flat articulated object on a tabletop, close an empty gripper (opening=0) and push laterally "
+            "against its vertical side face via a screened pose(contact_label=...) move, or keep any open hinged "
+            "handle/lever unlatched to tilt/lift it with one arm and clamp its exposed thickness with the other."
+        )
     if "scene_collision_geometry_missing" in rejected:
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "
                      "depend on it, end_attempt with outcome=blocked and give the obstacle and motion stage.")
@@ -434,6 +465,12 @@ def operating_notes(context, tools):
                 "Repeated object_slip on this held grip: stop attempting another large in-air rotation with the same "
                 "hold. Set the object down gently (or onto its side on open support), release, and regrasp a balanced "
                 "body/rim site or switch arms."
+            )
+        if any(isinstance(row, dict) and row.get("kind") == "pose" and row.get("last_reason") == "arrival_mismatch" for row in stalls):
+            notes.append(
+                "Repeated pose arrival_mismatch detected: inspect measured position_error_m and contacts—if within "
+                "~5–15 mm gravity sag on a loaded carry, advance to the next subgoal instead of retrying the same pose; "
+                "otherwise choose a less constrained waypoint or swap arms."
             )
     if sum(1 for row in rejected_moves if isinstance(row, dict)
            and row.get("rejected") == "all_trajectory_candidates_rejected") >= 2:

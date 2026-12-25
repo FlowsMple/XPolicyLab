@@ -805,6 +805,52 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertIn("Avoid top-surface downward friction", notes)
         self.assertIn("moving_link_lacks_thin_push_surface", notes)
 
+    def test_round6_pose_arrival_mismatch_stall_dexterous_pnp_and_clustered_guidance(self):
+        prog = PhysicalProgress()
+        carry = [{"kind": "pose", "arm": "left_arm", "carry_label": "cup", "pose": [0.1, 0.2, 1.0, 1, 0, 0, 0]}]
+        prog.observe(carry, {"arrived": False, "position_error_m": 0.0112}, ticks=300, native_tick=300)
+        self.assertNotIn("action_stalls", prog.context())
+        prog.observe(carry, {"arrived": False, "position_error_m": 0.0098}, ticks=280, native_tick=580)
+        stalls = prog.context().get("action_stalls", [])
+        self.assertEqual(len(stalls), 1)
+        self.assertEqual((stalls[0]["kind"], stalls[0]["last_reason"], stalls[0]["attempts"]), ("pose", "arrival_mismatch", 2))
+        self.assertAlmostEqual(stalls[0]["last_position_error_m"], 0.0098, places=4)
+        self.assertIn("gravity sag", stalls[0]["recovery"])
+
+        # Clean arrived pose resets arrival_mismatch streak
+        prog.observe(carry, {"arrived": True, "position_error_m": 0.002}, ticks=100, native_tick=680)
+        prog.observe(carry, {"arrived": False, "position_error_m": 0.010}, ticks=100, native_tick=780)
+        self.assertNotIn("action_stalls", prog.context())
+
+        # Dexterous plan_pick_and_place no_ik_solution across grasp/transport/place recommends hand tools (not assess_grasp)
+        hand_move = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "hand", "pick", "place"]}}})
+        pnp_tool = Tool("plan_pick_and_place", "PnP", {"type": "object"})
+        hand_notes = "\n".join(operating_notes({
+            "native_tick": 200,
+            "physical_progress": {"last_group": {"reason": "scene_path_collision"}},
+            "planning_queries_at_current_tick": [
+                {"tool": "plan_pick_and_place", "feasible": False,
+                 "transport_rejections": {"right_arm": {"predelivery/no_ik_solution": 2}}},
+            ],
+        }, [hand_move, pnp_tool]))
+        self.assertIn("propose_hand_grasp/compute_hand_grasp + propose_placement", hand_notes)
+        self.assertNotIn("assess_grasp", hand_notes)
+        self.assertIn("avoid wide power_wrap/tripod_pinch sweeps", hand_notes)
+
+        # Parallel-jaw arrival_mismatch + support_motion_requires_rigid_target notes
+        jaw_move = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "gripper", "pick", "place"]}}})
+        jaw_notes = "\n".join(operating_notes({
+            "native_tick": 580,
+            "physical_progress": {
+                "last_group": {"reason": "arrival_mismatch"},
+                "action_stalls": [{"kind": "pose", "arm": "left_arm", "last_reason": "arrival_mismatch", "attempts": 2}],
+            },
+            "rejected_moves_at_current_tick": [{"rejected": "support_motion_requires_rigid_target"}],
+        }, [jaw_move]))
+        self.assertIn("payload gravity sag", jaw_notes)
+        self.assertIn("Repeated pose arrival_mismatch", jaw_notes)
+        self.assertIn("support_motion_requires_rigid_target", jaw_notes)
+
 
 if __name__ == "__main__":
     unittest.main()
