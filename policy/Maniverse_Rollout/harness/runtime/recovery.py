@@ -275,6 +275,7 @@ class RecoveryQueue:
         self.sources = {}
         self.current = {}
         self.handover_destinations = {}
+        self._exhausted_route_keys = set()
         self.tick = None
 
     def remember_handover(self, args, result, tick):
@@ -295,6 +296,7 @@ class RecoveryQueue:
     def observe(self, actions, report, before, after, visible):
         if self.tick != after:
             self.current.clear()
+            self._exhausted_route_keys.clear()
             self.tick = after
         reason, evidence = _outcome(report)
         active = [a for a in actions if isinstance(a.get("arm"), str)]
@@ -396,9 +398,17 @@ class RecoveryQueue:
                 cause.setdefault("arm", arm)
             if label:
                 cause.setdefault("label", label)
-            # Repeated zero-tick rejections do not spend planning time on the same routes.
-            if not (self.route and self.route["failed_tick"] == after and self.route["actions"] == actions
-                    and self.route["evidence"] == cause):
+            # Repeated zero-tick rejections do not spend planning time on the same routes or
+            # re-run exhausted route comparisons for the same (arm, label, reason) at this tick.
+            route_key = (cause.get("arm"), cause.get("label"), cause.get("reason"))
+            same_tick_exhausted = (
+                before == after and not partial_push and not contact_stop
+                and route_key in self._exhausted_route_keys
+            )
+            if not same_tick_exhausted and not (
+                self.route and self.route["failed_tick"] == after and self.route["actions"] == actions
+                and self.route["evidence"] == cause
+            ):
                 push = report.get("push_contact")
                 deferred = bool(contact_stop or (primary.get("kind") == "articulate" and isinstance(push, dict)
                                 and (push.get("loaded") is True or unloaded_push_pad(push))))
@@ -444,6 +454,7 @@ class RecoveryQueue:
         """The resumed scene has a fresh placement registry and no previous query IDs."""
         self.current.clear()
         self.handover_destinations.clear()
+        self._exhausted_route_keys.clear()
         for pending in [*self.sources.values(), *self.grasps.values()]:
             query = pending.get("source_query")
             if query and "placement_id" in query["input"]:
@@ -467,6 +478,10 @@ class RecoveryQueue:
             retired = False
             if kind == "route":
                 pending["deferred"] = result.get("retry_after_state_change") is True
+                if (result.get("status") in ("no_feasible_route", "comparison_unavailable")
+                        and not pending["deferred"]):
+                    ev = pending.get("evidence") or {}
+                    self._exhausted_route_keys.add((ev.get("arm"), ev.get("label"), ev.get("reason")))
             else:
                 pending["last_status"] = result.get("status")
                 pending["observed_arms"] = sorted({*result.get("touching_arms", ()), *result.get("blocked_arms", {})})

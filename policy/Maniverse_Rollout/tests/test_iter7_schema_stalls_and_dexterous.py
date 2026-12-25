@@ -346,6 +346,125 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
             for name in xpl_skills:
                 self.assertEqual(xpl_skills[name]["sha256"], wedojo_skills[name]["sha256"], f"skill mismatch: {name}")
 
+    def test_direct_batch_and_per_tick_heavy_planning_budget_guards(self):
+        class _SlowGraspEnv(_SchemaAndStreakEnv):
+            supports_tick_scoped_query_results = True
+
+            def __init__(self):
+                super().__init__(reject_moves=False)
+                self.query_calls = []
+
+            def describe(self, requested):
+                spec = super().describe(requested)
+                reads = (
+                    Tool("compute_hand_grasp", "Compute hand grasp.", {
+                        "type": "object",
+                        "properties": {"idx": {"type": "integer"}},
+                    }),
+                )
+                return EnvironmentSpec(
+                    instruction=spec.instruction,
+                    observation=spec.observation,
+                    action=spec.action,
+                    read_tools=reads,
+                    evaluator_bound=True,
+                    simultaneous_key="arm",
+                )
+
+            def query(self, name, args):
+                self.query_calls.append((name, dict(args)))
+                time.sleep(0.05)
+                return {"native_tick": self.tick, "feasible": True, "candidate_id": f"cid_{args.get('idx')}"}
+
+        env = _SlowGraspEnv()
+        # Turn 1: direct batch of 4 slow compute_hand_grasp calls with 0.08s batch cap ->
+        # call 0 (0.05s) + call 1 (0.05s, total 0.10s >= 0.08s) run; calls 2 & 3 short-circuit!
+        # Turn 2: advance tick via home -> resets per-tick spend.
+        policy = _RecordingScriptPolicy([
+            [
+                ("compute_hand_grasp", {"idx": 0}),
+                ("compute_hand_grasp", {"idx": 1}),
+                ("compute_hand_grasp", {"idx": 2}),
+                ("compute_hand_grasp", {"idx": 3}),
+            ],
+            [("move", {"kind": "home", "arm": "left_arm"})],
+            [("end_attempt", {"outcome": "blocked", "reason": "done"})],
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            job = config.validate({
+                "tools": ["compute_hand_grasp"],
+                "max_ticks": 100,
+                "max_api_calls": 10,
+                "wall_seconds": 60,
+                "request_seconds": 30,
+                "program_tool": {
+                    "enabled": True,
+                    "max_heavy_tool_calls": 12,
+                    "max_heavy_tool_seconds": 0.08,
+                },
+            })
+            run_episode(env, policy, job, out, time.monotonic() + 30.0)
+
+        self.assertEqual(len(env.query_calls), 2)
+        batch_results = policy.contexts[1]["query_results"]
+        self.assertEqual(len(batch_results), 4)
+        self.assertTrue(batch_results[0]["result"].get("feasible"))
+        self.assertTrue(batch_results[1]["result"].get("feasible"))
+        self.assertTrue(batch_results[2]["result"].get("budget_exceeded"))
+        self.assertEqual(batch_results[2]["result"].get("reason"), "turn_planning_budget_exceeded")
+        self.assertTrue(batch_results[3]["result"].get("budget_exceeded"))
+
+        # Verify planning_budget_at_current_tick note and submit_trajectory(candidates) collision note
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose"]}}})
+        preview_tool = Tool("preview_motion", "Preview", {"type": "object", "properties": {}})
+        traj_tool = Tool("submit_trajectory", "Submit", {"type": "object", "properties": {"candidates": {"type": "array"}}})
+        notes = "\n".join(operating_notes({
+            "native_tick": 709,
+            "planning_budget_at_current_tick": {"native_tick": 709, "heavy_calls": 12, "heavy_seconds": 85.4, "by_tool": {"object_move_target": 12}},
+            "rejected_moves_at_current_tick": [{"rejected": "carried_object_path_obstructed"}],
+        }, [move_tool, preview_tool, traj_tool]))
+        self.assertIn("Already spent 85s (12 heavy planning calls) at tick 709", notes)
+        self.assertIn("submit_trajectory(candidates=[...])", notes)
+
+    def test_recovery_queue_skips_redundant_exhausted_same_tick_route_comparisons(self):
+        from Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
+
+        q = RecoveryQueue()
+        calls = []
+
+        def compare(kind, pending, *, remaining_ticks):
+            del pending, remaining_ticks
+            calls.append((kind, q.tick))
+            return {"status": "no_feasible_route"}
+
+        act1 = [{"kind": "pose", "arm": "right_arm", "carry_label": "item", "pose": [0.1, 0.3, 0.96, 1, 0, 0, 0]}]
+        act2 = [{"kind": "pose", "arm": "right_arm", "carry_label": "item", "pose": [0.1, 0.3, 0.97, 1, 0, 0, 0]}]
+        act_other_arm = [{"kind": "pose", "arm": "left_arm", "carry_label": "item", "pose": [0.1, 0.3, 0.97, 1, 0, 0, 0]}]
+        rep_right = {"rejected": "carried_object_path_obstructed", "arm": "right_arm", "label": "item"}
+        rep_left = {"rejected": "carried_object_path_obstructed", "arm": "left_arm", "label": "item"}
+
+        # First zero-tick rejection at tick 709 runs compare_recovery once -> marks (right_arm, item, reason) exhausted.
+        q.observe(act1, rep_right, 709, 709, {})
+        list(q.comparisons(compare, remaining_ticks=1000))
+        self.assertEqual(calls, [("route", 709)])
+
+        # Tweaked pose hitting the same (right_arm, item, reason) at tick 709 MUST NOT re-run compare_recovery!
+        q.observe(act2, rep_right, 709, 709, {})
+        list(q.comparisons(compare, remaining_ticks=1000))
+        self.assertEqual(calls, [("route", 709)])
+
+        # Different arm at tick 709 still runs compare_recovery.
+        q.observe(act_other_arm, rep_left, 709, 709, {})
+        list(q.comparisons(compare, remaining_ticks=1000))
+        self.assertEqual(calls, [("route", 709), ("route", 709)])
+
+        # After any physics tick advance (709 -> 720), right_arm route comparison is fresh again.
+        q.observe([{"kind": "home", "arm": "left_arm"}], {"arrived": True}, 709, 720, {})
+        q.observe(act2, rep_right, 720, 720, {})
+        list(q.comparisons(compare, remaining_ticks=980))
+        self.assertEqual(calls, [("route", 709), ("route", 709), ("route", 720)])
+
 
 if __name__ == "__main__":
     unittest.main()

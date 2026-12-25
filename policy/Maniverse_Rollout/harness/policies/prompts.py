@@ -336,9 +336,14 @@ def operating_notes(context, tools):
         notes.append("The reported obstacle has no planning geometry. If all routes for the required motion "
                      "depend on it, end_attempt with outcome=blocked and give the obstacle and motion stage.")
     elif "preview_motion" in by_name and any(isinstance(code, str) and is_collision_reason(code) for code in rejected):
+        cand_direct = (
+            " Or submit 2–4 candidate routes directly via submit_trajectory(candidates=[...]) to dry-run "
+            "and execute the first feasible route in one turn without re-screening."
+            if "candidates" in traj_props else ""
+        )
         notes.append("Use preview_motion to compare 2–4 routes for the blocked stage. Choose waypoints "
                      "from the reported obstacle and clearance normal. Compare feasible motion_ticks and "
-                     "endpoint utility before submitting one route.")
+                     "endpoint utility before submitting one route." + cand_direct)
     elif ("pose" in kinds and "preview_motion" not in by_name and len(rejected_moves) >= 2
           and all(row.get("rejected") in ("no_ik_solution", "trajectory_optimization_failed", "joint_space_planning_failed")
                   for row in rejected_moves[-2:])):
@@ -397,6 +402,15 @@ def operating_notes(context, tools):
             "variations of the same blocked pose/route; switch strategy—move to open workspace clear of robot "
             "torso/crossbar/obstacles, decompose a large reorientation into lay-on-side + regrasp or bimanual "
             "handoff, or switch arms."
+        )
+    tick_budget = context.get("planning_budget_at_current_tick")
+    if isinstance(tick_budget, dict):
+        hc = tick_budget.get("heavy_calls", 0)
+        hs = tick_budget.get("heavy_seconds", 0.0)
+        notes.append(
+            f"Already spent {hs:.0f}s ({hc} heavy planning calls) at tick {tick}. Stop running additional "
+            "grasp/IK/preview_motion/object_move_target grids at this tick; act on the best feasible candidate "
+            "via submit_trajectory(candidates=[...]) or change arm/workspace strategy."
         )
     return list(dict.fromkeys(notes))
 

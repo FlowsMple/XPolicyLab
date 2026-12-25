@@ -19,6 +19,7 @@ from .contracts import (
 )
 from .runtime.action_receipt import RECEIPT_LIMIT, compact_action_receipt, resolved_pose_actions
 from .runtime.program_tool import (
+    DEFAULT_MAX_HEAVY_TOOL_CALLS, DEFAULT_MAX_HEAVY_TOOL_SECONDS, HEAVY_PLANNING_TOOLS,
     PROGRAM_TOOL, ProgramRunner, allowed_program_tools, normalize_program_tool_config,
     program_tool_declaration,
 )
@@ -276,6 +277,19 @@ class Episode:
         self.last_reward_status = None
         self.same_tick_turns = 0
         self._last_plan_tick = None
+        self.tick_heavy_calls = 0
+        self.tick_heavy_seconds = 0.0
+        self.tick_heavy_by_tool = {}
+
+    def _reset_tick_planning_spend(self):
+        self.tick_heavy_calls = 0
+        self.tick_heavy_seconds = 0.0
+        self.tick_heavy_by_tool.clear()
+
+    def _record_heavy_tool_spend(self, name, elapsed_s):
+        self.tick_heavy_calls += 1
+        self.tick_heavy_seconds += max(0.0, float(elapsed_s))
+        self.tick_heavy_by_tool[name] = self.tick_heavy_by_tool.get(name, 0) + 1
 
     def _init_previous_attempt(self, attempt_agent):
         if not isinstance(attempt_agent, dict):
@@ -464,6 +478,7 @@ class Episode:
         if self.query_cache is not None:
             self.query_cache.clear()
         self.placement_previews.clear()
+        self._reset_tick_planning_spend()
         verification = dict(res.get("prefix_verification") or {})
         if verification.get("status") != "failed":
             try:
@@ -786,6 +801,7 @@ class Episode:
         if self.query_cache is not None:
             self.query_cache.clear()
         self.placement_previews.clear()
+        self._reset_tick_planning_spend()
         return result.execution
 
     def preflight(self, actions, submission, *, trace_name="pending_preflight"):
@@ -1224,6 +1240,10 @@ class Episode:
         cfg = normalize_program_tool_config(self.job.get("program_tool"))
         if not cfg.enabled:
             raise RejectedAction("program_tool_disabled")
+        if self.tick_heavy_seconds >= 60.0 or self.tick_heavy_calls >= 14:
+            tight_calls = min(cfg.max_heavy_tool_calls, 4) if cfg.max_heavy_tool_calls is not None else None
+            tight_secs = min(cfg.max_heavy_tool_seconds, 12.0) if cfg.max_heavy_tool_seconds is not None else None
+            cfg = replace(cfg, max_heavy_tool_calls=tight_calls, max_heavy_tool_seconds=tight_secs)
         allowed = allowed_program_tools(
             cfg, self._active_validators.keys(), action_name=self.spec.action.name,
         )
@@ -1356,7 +1376,12 @@ class Episode:
             if reply is not None:
                 self.planning_cache_hits += 1
             else:
-                reply = self.query(name, args)
+                t0 = time.monotonic()
+                try:
+                    reply = self.query(name, args)
+                finally:
+                    if name in HEAVY_PLANNING_TOOLS:
+                        self._record_heavy_tool_spend(name, time.monotonic() - t0)
                 if cache is not None:
                     cache.remember_measurement(name, args, key, reply)
                     cache.remember_planning(name, key, reply)
@@ -1433,6 +1458,13 @@ class Episode:
                        "remaining_wall_seconds": max(0, int(self.deadline - time.monotonic()))}
             if self.same_tick_turns >= 3:
                 context["same_tick_planning_turns"] = self.same_tick_turns
+            if self.tick_heavy_calls >= 8 or self.tick_heavy_seconds >= 35.0:
+                context["planning_budget_at_current_tick"] = {
+                    "native_tick": self.ticks,
+                    "heavy_calls": self.tick_heavy_calls,
+                    "heavy_seconds": round(self.tick_heavy_seconds, 1),
+                    "by_tool": dict(self.tick_heavy_by_tool),
+                }
             if self.spec.observation.get("navigation") and self.timed_ticks:
                 context["stage_budget"] = stage_budget(context, self.timed_ticks, self.policy.usage["api_calls"],
                                                        self.timing_seconds, self.last_action_kind)
@@ -1477,6 +1509,16 @@ class Episode:
             mixed = batch and (not set(batch_names) <= read_names | {MEMORY.name}
                                or batch_names.count(MEMORY.name) > 1
                                or (MEMORY.name in batch_names and MEMORY.name not in validators))
+            batch_heavy_calls = 0
+            batch_heavy_seconds = 0.0
+            raw_pt_cfg = self.job.get("program_tool")
+            if isinstance(raw_pt_cfg, dict):
+                pt_cfg = normalize_program_tool_config(raw_pt_cfg)
+                batch_heavy_max_calls = pt_cfg.max_heavy_tool_calls
+                batch_heavy_max_secs = pt_cfg.max_heavy_tool_seconds
+            else:
+                batch_heavy_max_calls = DEFAULT_MAX_HEAVY_TOOL_CALLS
+                batch_heavy_max_secs = DEFAULT_MAX_HEAVY_TOOL_SECONDS
             for index, (name, args) in enumerate(calls):
                 check_running(self.output, self.deadline)
                 row = {"request": request, "tool": name, "input": args, "before_tick": self.ticks}
@@ -1499,17 +1541,44 @@ class Episode:
                         raise pre_error
                     if candidate_selection is None:
                         self._validate_tool_args(name, args, validators)
-                    first_image = len(self.attachments)
-                    result = (
-                        self.trajectory(row["input"], request, candidate_selection=candidate_selection)
-                        if candidate_selection is not None
-                        else self.dispatch(name, args, request, skills, outcome)
+                    is_cached_heavy = (
+                        batch and name in HEAVY_PLANNING_TOOLS and self.query_cache is not None
+                        and self.query_cache.planning_result(name, arguments_key(args)) is not None
                     )
-                    if batch and len(self.attachments) > first_image:
-                        pictures = [replace(image, name=f"Query {index + 1} ({name}): {image.name}")
-                                    for image in self.attachments[first_image:]]
-                        self.attachments[first_image:] = pictures
-                        row["images"] = [image.name for image in pictures]
+                    heavy_exceeded = (
+                        batch and name in HEAVY_PLANNING_TOOLS and not is_cached_heavy and batch_heavy_calls >= 1
+                        and (
+                            (batch_heavy_max_calls is not None and batch_heavy_calls >= batch_heavy_max_calls)
+                            or (batch_heavy_max_secs is not None and batch_heavy_seconds >= batch_heavy_max_secs)
+                        )
+                    )
+                    if heavy_exceeded:
+                        result = {
+                            "budget_exceeded": True,
+                            "reason": "turn_planning_budget_exceeded",
+                            "tool": name,
+                            "batch_heavy_calls": batch_heavy_calls,
+                            "batch_heavy_seconds": round(batch_heavy_seconds, 3),
+                            "note": "Heavy planning budget for this direct batch was reached; use already-found candidates or switch strategy.",
+                        }
+                    else:
+                        first_image = len(self.attachments)
+                        t_call = time.monotonic()
+                        try:
+                            result = (
+                                self.trajectory(row["input"], request, candidate_selection=candidate_selection)
+                                if candidate_selection is not None
+                                else self.dispatch(name, args, request, skills, outcome)
+                            )
+                        finally:
+                            if batch and name in HEAVY_PLANNING_TOOLS and not is_cached_heavy:
+                                batch_heavy_calls += 1
+                                batch_heavy_seconds += max(0.0, time.monotonic() - t_call)
+                        if batch and len(self.attachments) > first_image:
+                            pictures = [replace(image, name=f"Query {index + 1} ({name}): {image.name}")
+                                        for image in self.attachments[first_image:]]
+                            self.attachments[first_image:] = pictures
+                            row["images"] = [image.name for image in pictures]
                 except RejectedAction as error:
                     result = error.report()
                 serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
