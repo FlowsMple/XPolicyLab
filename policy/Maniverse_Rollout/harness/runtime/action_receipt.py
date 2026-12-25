@@ -6,6 +6,7 @@ import math
 RECEIPT_LIMIT = 6000
 _FIRST = (
     "pending_discarded", "pending_discard_reason", "pending_preflight", "checkpoint", "effect",
+    "reward_progress",
     "expectation_for_next_observation", "settled_hold_ticks_skipped", "confirmed_collision_pairs",
     "interrupted", "rejected", "failed_stage", "reason", "arrived", "released", "detached",
     "contact_confirmed", "independent_lift_confirmed", "joint", "target", "position", "initial",

@@ -169,6 +169,7 @@ def prepare_interface(environment, job, output, modes, skills):
     write_json(output / "interface.json", {
         "instruction": instruction, "native_instruction": native, "evaluator_bound": bound,
         **({"reward_reference": spec.reward_reference} if spec.reward_reference is not None else {}),
+        **({"reward_spec": spec.reward_spec} if spec.reward_spec is not None else {}),
         "unavailable_optional": sorted(missing), "observation": spec.observation,
         "available_skills": skill_catalog(skills),
         "tools": [tool.definition() for tool in tools],
@@ -261,6 +262,7 @@ class Episode:
         self.preview_validator = None
         self.last_action_kind = None
         self.timed_ticks = 0
+        self.last_reward_status = None
 
     def _init_previous_attempt(self, attempt_agent):
         if not isinstance(attempt_agent, dict):
@@ -694,20 +696,30 @@ class Episode:
             self.resumed_placement_queries = recorded_placement_queries(source, end_tick)
 
     def request(self, context, images, tools):
+        extra = {}
         if self.spec.reward_reference is not None:
-            context = {**context, "reward_reference": self.spec.reward_reference}
+            extra["reward_reference"] = self.spec.reward_reference
+        if self.spec.reward_spec is not None:
+            extra["reward_spec"] = self.spec.reward_spec
+        if extra:
+            context = {**context, **extra}
         phase = "policy_checkpoint" if context.get("mode") == "checkpoint" else "policy_plan"
         with measure_seconds(self.timing_seconds, phase):
             return decide(self.policy, context, images, tools, self.job, self.output, self.deadline, self.prior_usage)
 
     def observe(self, *, include_images: bool = True):
         with measure_seconds(self.timing_seconds, "observation"):
+            obs = None
             if not include_images:
                 try:
-                    return self.env.observe(include_images=False)
+                    obs = self.env.observe(include_images=False)
                 except TypeError:
-                    pass
-            return self.env.observe()
+                    obs = None
+            if obs is None:
+                obs = self.env.observe()
+            if isinstance(obs.state, dict) and isinstance(obs.state.get("reward_status"), dict):
+                self.last_reward_status = obs.state["reward_status"]
+            return obs
 
     def query(self, name, args):
         with measure_seconds(self.query_seconds, name):
@@ -972,6 +984,7 @@ class Episode:
                 gate_verdict = evaluate_deterministic_gate(
                     gate, execution, self.progress.context(), observation.state,
                     actions=group["actions"],
+                    next_actions=next_group["actions"],
                 )
                 if gate_verdict["passed"]:
                     self.deterministic_checkpoints_passed += 1
@@ -1469,8 +1482,21 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
     if recording.get("complete") is not True and outcome["status"] == "finished":
         outcome["task_reason"] = outcome["reason"]
         outcome.update(status="failed", reason="incomplete_recording", failure_stage="recording")
+    final_reward_status = None
+    try:
+        inspect_reward = getattr(environment, "inspect_reward_status", None)
+        if callable(inspect_reward):
+            cand_status = inspect_reward()
+            if isinstance(cand_status, dict):
+                final_reward_status = cand_status
+    except Exception:
+        final_reward_status = None
+    if final_reward_status is None and isinstance(episode.last_reward_status, dict):
+        final_reward_status = episode.last_reward_status
     if episode.gripper_audit is not None:
         outcome["gripper_cycle_observations"] = episode.gripper_audit.report()
+    if final_reward_status is not None:
+        outcome["reward_status"] = final_reward_status
     feedback, ticks = episode.feedback, episode.ticks
     outcome.update(
         task_success=feedback.success, feedback=asdict(feedback), actions=episode.actions,

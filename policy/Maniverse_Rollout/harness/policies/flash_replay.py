@@ -8,6 +8,7 @@ from the exact live simulation tick.
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,11 @@ _ACTION_KEYS_BY_KIND: dict[str, frozenset[str]] = {
     "gripper": frozenset({"arm", "kind", "opening", "contact_label", "preshape", "fingers", "confirm_collision"}),
     "hand": frozenset({"arm", "kind", "preshape", "closure", "opening", "fingers", "contact_label", "confirm_collision"}),
     "home": frozenset({"arm", "kind", "via_poses", "confirm_collision"}),
+    "navigate": frozenset({
+        "kind", "target_pose", "target_xy_yaw", "relative_xy_yaw", "key_point",
+        "direct", "turn_in_place_threshold_deg", "target_projection_tolerance_m",
+        "position_tolerance_m", "yaw_tolerance_deg",
+    }),
 }
 
 
@@ -336,7 +342,43 @@ class FlashReplayPolicy:
                     action["via_poses"] = [apply_relative_pose(anc_entry["pose"], wp) for wp in rel_vias]
             return action
 
-        # Direct symbolic action (articulate, disengage, gripper, hand, home, navigate)
+        if kind == "navigate":
+            allowed = _ACTION_KEYS_BY_KIND["navigate"]
+            action = {k: v for k, v in step.items() if k in allowed}
+            anchor = step.get("anchor_label")
+            rel = step.get("relative_base_pose")
+            if isinstance(anchor, str) and anchor and rel is not None:
+                anc_entry = scene_summary.get(anchor)
+                if not (isinstance(anc_entry, dict) and isinstance(anc_entry.get("pose"), list) and len(anc_entry["pose"]) == 7):
+                    return None
+                raw_target = apply_relative_pose(anc_entry["pose"], rel)
+                grounded_z = (
+                    float(step["target_pose"][2])
+                    if isinstance(step.get("target_pose"), list) and len(step["target_pose"]) == 7
+                    else float(raw_target[2])
+                )
+                w, x, y, z = [float(v) for v in raw_target[3:7]]
+                n = math.sqrt(w * w + x * x + y * y + z * z)
+                if n > 1e-12:
+                    w, x, y, z = w / n, x / n, y / n, z / n
+                    yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+                else:
+                    yaw = 0.0
+                half = 0.5 * yaw
+                action["target_pose"] = [
+                    round(float(raw_target[0]), 6),
+                    round(float(raw_target[1]), 6),
+                    round(grounded_z, 6),
+                    round(math.cos(half), 7),
+                    0.0,
+                    0.0,
+                    round(math.sin(half), 7),
+                ]
+                for stale_key in ("target_xy_yaw", "relative_xy_yaw", "key_point"):
+                    action.pop(stale_key, None)
+            return action
+
+        # Direct symbolic action (articulate, disengage, gripper, hand, home)
         allowed = _ACTION_KEYS_BY_KIND.get(kind)
         if allowed is not None:
             return {k: v for k, v in step.items() if k in allowed}

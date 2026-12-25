@@ -949,6 +949,178 @@ class TestIter3HarnessAndFlashUpgrades(unittest.TestCase):
         }, [move_tool]))
         self.assertNotIn("relative_pose", notes_stale)
 
+    def test_symbolic_plan_and_flash_replay_anchor_navigate_steps(self):
+        import math
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ep_dir = root / "src_ep"
+            rec_dir = ep_dir / "recording"
+            rec_dir.mkdir(parents=True)
+            (ep_dir / "episode.json").write_text(
+                json.dumps({"task_success": True, "instruction": "Dock and pick.", "acknowledged_ticks": 40}),
+                encoding="utf-8",
+            )
+            # Object workbench at (1.0, 2.0, 0.75) yaw=0; shelf at (3.0, 2.0, 0.80) yaw=0.
+            (rec_dir / "object_states.json").write_text(
+                json.dumps([
+                    {
+                        "native_tick": 0,
+                        "objects": {
+                            "workbench": {"pose": [1.0, 2.0, 0.75, 1.0, 0.0, 0.0, 0.0]},
+                            "shelf": {"pose": [3.0, 2.0, 0.80, 1.0, 0.0, 0.0, 0.0]},
+                        },
+                    },
+                    {
+                        "native_tick": 20,
+                        "objects": {
+                            "workbench": {"pose": [1.0, 2.0, 0.75, 1.0, 0.0, 0.0, 0.0]},
+                            "shelf": {"pose": [3.0, 2.0, 0.80, 1.0, 0.0, 0.0, 0.0]},
+                        },
+                    },
+                ]),
+                encoding="utf-8",
+            )
+            yaw_90 = math.pi / 2.0
+            dock_wb = [1.0, 1.3, 0.0, round(math.cos(yaw_90 / 2), 7), 0.0, 0.0, round(math.sin(yaw_90 / 2), 7)]
+            decisions = [
+                {
+                    "event": "result",
+                    "tool": "propose_base_pose",
+                    "input": {"label": "workbench"},
+                    "result": {"label": "workbench", "candidates": [{"base_pose": dock_wb}]},
+                },
+                {
+                    "event": "group_result",
+                    "before_tick": 0,
+                    "after_tick": 20,
+                    "actions": [{"kind": "navigate", "target_pose": dock_wb}],
+                    "result": {"arrived": True, "applied_ticks": 20, "measured_base_pose": dock_wb},
+                },
+                {
+                    "event": "group_result",
+                    "before_tick": 20,
+                    "after_tick": 30,
+                    "actions": [{"kind": "navigate", "target_xy_yaw": [3.0, 1.4, yaw_90]}],
+                    "result": {"arrived": True, "applied_ticks": 10, "measured_base_pose": [3.0, 1.4, 0.0, dock_wb[3], 0.0, 0.0, dock_wb[6]]},
+                },
+                {
+                    "event": "group_result",
+                    "before_tick": 30,
+                    "after_tick": 40,
+                    "actions": [{"kind": "place", "arm": "left_arm", "label": "book", "support_label": "shelf", "object_pose": [3.0, 2.0, 0.85, 1.0, 0.0, 0.0, 0.0]}],
+                    "result": {"arrived": True, "applied_ticks": 10},
+                },
+            ]
+            (ep_dir / "decisions.jsonl").write_text(
+                "\n".join(json.dumps(d) for d in decisions) + "\n",
+                encoding="utf-8",
+            )
+
+            plan = extract_symbolic_plan(ep_dir)
+            nav0, nav1 = plan["steps"][0], plan["steps"][1]
+            self.assertEqual(nav0["kind"], "navigate")
+            self.assertEqual(nav0["anchor_label"], "workbench")
+            self.assertIn("relative_base_pose", nav0)
+            self.assertEqual(nav1["kind"], "navigate")
+            self.assertEqual(nav1["anchor_label"], "shelf")
+            self.assertIn("relative_base_pose", nav1)
+            self.assertNotIn("target_xy_yaw", nav1)
+
+            # Replay on a perturbed episode: workbench shifted (+0.6, -0.4) and rotated +90 deg around Z!
+            q90 = [round(math.cos(yaw_90 / 2), 7), 0.0, 0.0, round(math.sin(yaw_90 / 2), 7)]
+
+            class _NavReplayEnv(_DummyEnv):
+                def observe(self, *, include_images=True):
+                    self.observe_calls.append(include_images)
+                    state = {
+                        "native_tick": self.tick,
+                        "scene_summary": {
+                            "workbench": {"kind": "rigid", "pose": [1.6, 1.6, 0.75, *q90]},
+                            "shelf": {"kind": "rigid", "pose": [3.5, 2.2, 0.80, 1.0, 0.0, 0.0, 0.0]},
+                        },
+                    }
+                    imgs = (Image("cam_head", b"\xff\xd8\xff\xd9"),) if include_images else ()
+                    return Observation(state, imgs)
+
+                def step(self, action, **kwargs):
+                    del kwargs
+                    self.step_calls.append(dict(action))
+                    self.tick += 10
+                    done = action.get("kind") == "place"
+                    return StepResult(
+                        ticks=10,
+                        execution={"arrived": True, "applied_ticks": 10},
+                        feedback=Feedback(terminated=done, success=True if done else None),
+                    )
+
+            env = _NavReplayEnv()
+            fallback = _ScriptedFallbackPolicy([])
+            out = root / "replay_nav"
+            out.mkdir()
+            flash = FlashReplayPolicy(plan, fallback, output=out)
+            job = config.validate({"tools": [], "max_ticks": 100, "max_api_calls": 10, "wall_seconds": 60, "request_seconds": 30})
+            outcome = run_episode(env, flash, job, out, time.monotonic() + 30.0)
+            self.assertTrue(outcome["task_success"])
+            self.assertEqual(fallback.calls, 0)
+            # Original dock_wb was (0.0, -0.7) in workbench frame facing +Y (yaw=+90 deg).
+            # Rotated +90 deg around workbench (1.6, 1.6) -> (+0.7, 0.0) offset => (2.3, 1.6), facing -X (yaw=180 deg).
+            act0 = env.step_calls[0]
+            self.assertEqual(act0["kind"], "navigate")
+            self.assertAlmostEqual(act0["target_pose"][0], 2.3, places=4)
+            self.assertAlmostEqual(act0["target_pose"][1], 1.6, places=4)
+            self.assertAlmostEqual(act0["target_pose"][2], 0.0, places=5)
+            # Upright quaternion: qx == qy == 0
+            self.assertAlmostEqual(act0["target_pose"][4], 0.0, places=6)
+            self.assertAlmostEqual(act0["target_pose"][5], 0.0, places=6)
+            # Second navigate shifted by (+0.5, +0.2) with shelf -> (3.5, 1.6)
+            act1 = env.step_calls[1]
+            self.assertAlmostEqual(act1["target_pose"][0], 3.5, places=4)
+            self.assertAlmostEqual(act1["target_pose"][1], 1.6, places=4)
+
+    def test_deterministic_gate_blocks_bare_air_grasp_before_motion_group(self):
+        from Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
+
+        close_actions = [{"arm": "left_arm", "kind": "gripper", "opening": 0.0}]
+        nav_next = [{"kind": "navigate", "relative_xy_yaw": {"dy_m": -0.3, "frame": "env"}, "direct": True}]
+        home_next = [{"arm": "left_arm", "kind": "home"}]
+
+        # 1. Bare gripper close with ZERO observed contact followed by navigate MUST fail closed.
+        air_grasp = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            {"applied_ticks": 100, "planned_ticks": 100},
+            {},
+            {"native_tick": 100},
+            actions=close_actions,
+            next_actions=nav_next,
+        )
+        self.assertFalse(air_grasp["passed"])
+        self.assertEqual(air_grasp["decision"], "REPLAN")
+        self.assertIn("closing_gripper_contact", air_grasp["checked"])
+
+        # 2. Bare gripper close WITH real measured object contact on that arm passes cleanly.
+        real_grasp = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            {"applied_ticks": 100, "planned_ticks": 100},
+            {},
+            {"native_tick": 100, "active_contacts_summary": {"arm_contacts": {"left_arm": ["chair"]}}},
+            actions=close_actions,
+            next_actions=nav_next,
+        )
+        self.assertTrue(real_grasp["passed"])
+        self.assertEqual(real_grasp["decision"], "CONTINUE")
+
+        # 3. Closing empty gripper before homing is not blocked.
+        before_home = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            {"applied_ticks": 100, "planned_ticks": 100},
+            {},
+            {"native_tick": 100},
+            actions=close_actions,
+            next_actions=home_next,
+        )
+        self.assertTrue(before_home["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

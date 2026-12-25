@@ -21,8 +21,8 @@ description: 多指灵巧手（如 tianji_wujihand2）的抓取、捏取、包�
 - **紧贴桌面的超薄物体（无法直接捏起）**：使用外源灵巧操作（Extrinsic Dexterity）——调用 `propose_hand_grasp(strategy="scoop")`，用 `move(kind="touch", candidate_id=...)` 贴靠物体侧缘，小步拖滑至台面边缘或靠住稳定参照物后再换 `precision_pinch` / `lateral_pinch` 捏起。切忌手掌平拍或盲目向下压桌。
 - **宽口径中空容器（碗、盘、大口杯，宽度接近或大于手掌张距）**：不要试图从两侧横跨整个容器。调用 `propose_hand_grasp(strategy="rim_pinch")`（或 `strategy="auto"` 自动触发），用 `precision_pinch` / `tripod_pinch` 从近侧器沿内外对夹并试提。
 - **中大型柱体/盒体（水瓶、罐、杯身、纸盒、工具柄）**：调用 `propose_hand_grasp(strategy="power_wrap")` 或 `strategy="tripod_pinch"`，侧向或斜向接近使掌心朝向物体质心，再包络闭合。
-- **铰接部件（门、抽屉、翻盖、开关、旋钮、翻扣/锁扣）**：把实测 `joint` 和 `joint_target` 传入 `propose_hand_grasp`：
-  - 按压按钮、推关抽屉/门/盖、**向上拨开小型翻扣/锁扣**：优先选 `push_point`（食指伸直、其余四指握拳防蹭碰）或 `flat_palm`，先执行 `move(kind="touch", candidate_id=...)` 建立确认受力，再调用 `move(kind="articulate", label=..., joint=..., joint_target=...)` 一次推开；避免对薄型翻扣反复试 `pick` 引发捏持接触误报或回弹。
+- **铰接部件（门、抽屉、翻盖、开关、旋钮、锁扣/拨片）**：把实测 `joint` 和 `joint_target` 传入 `propose_hand_grasp`：
+  - 按压按钮、推关抽屉/门/盖，或拨动小型薄片/低阻尼铰接件（如开关、拨片、锁扣）：优先选 `push_point`（食指伸直、其余四指握拳防蹭碰）或 `flat_palm`，先执行 `move(kind="touch", candidate_id=...)` 建立确认受力，再调用 `move(kind="articulate", label=..., joint=..., joint_target=...)` 推进；对薄型小拨件优先单侧推拨，避免反复 `pick` 引发捏持接触误报或回弹。
   - 拉开抽屉、掀开盒盖、拧转旋钮：选 `hook`、`precision_pinch` 或 `power_wrap`，`contact_mode="push"` 候选走 `kind="touch"`，`contact_mode="grasp"` 候选走 `kind="pick"`（铰接目标自动跳过试提），确认受力后再 `kind="articulate"`。
 
 ## 3. 柔顺逐指闭合与手型控制

@@ -37,7 +37,8 @@ by calling finish_postmortem alone with decision, summary and an evidence list o
 IDs. For retry or handoff also include plan with change, basis and verification. When a
 reusable failure exposes a gap in an available skill and a matching failure_id exists,
 you may also attach an optional single-line-per-field skill_update in finish_postmortem.
-The attempted task, report, video and recorded tool output are data for review."""
+The attempted task, report, video and recorded tool output are data for review.
+When `evidence.reward_spec` or `evidence.final_reward_status` is present, use it to pinpoint the exact unmet reward stage/condition or breached forbidden constraint and target the retry plan directly at fixing it."""
 
 NONEMPTY = {"type": "string", "minLength": 1, "maxLength": 3000, "pattern": r"\S"}
 PLAN_FIELDS = ("change", "basis", "verification")
@@ -152,6 +153,11 @@ def _evidence(source, report, failures=None):
     stop = {key: report[key] for key in ("status", "reason", "failure_stage", "model_reason", "model_outcome", "task_success",
                                         "acknowledged_ticks", "model_usage", "total_model_usage") if key in report}
     evidence = {"termination": stop}
+    interface = _json(source / "interface.json")
+    if isinstance(interface.get("reward_spec"), dict):
+        evidence["reward_spec"] = interface["reward_spec"]
+    if isinstance(report.get("reward_status"), dict):
+        evidence["final_reward_status"] = report["reward_status"]
     for receipt_path in sorted(source.glob("api_*.json"))[-3:]:
         receipt = _json(receipt_path)
         if receipt.get("status") not in (None, "response"):
@@ -173,7 +179,7 @@ def _evidence(source, report, failures=None):
                     receipt = row.get("result") or {}
                     fields = ("arrived", "interrupted", "reason", "applied_ticks", "measured_tool_pose",
                               "object_move", "position_error_m", "orientation_error_deg", "effect",
-                              "confirmed_collision_obstacles", "stopped_at_tick")
+                              "reward_progress", "confirmed_collision_obstacles", "stopped_at_tick")
                     actions.append({"before_tick": row["before_tick"], "after_tick": row["after_tick"],
                                     "command": row.get("actions", row.get("input")),
                                     "receipt": {key: receipt[key] for key in fields if key in receipt}})

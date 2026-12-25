@@ -55,6 +55,7 @@ class EnvironmentSpec:
     # Matching commands must be the only action in their group.
     solo_action_schemas: tuple[dict, ...] = ()
     reward_reference: dict | None = None
+    reward_spec: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,7 @@ class Environment(Protocol):
       receive measured physical progress evidence.
     - ``physics_telemetry()``: return ``{"physics_step_seconds": float}`` telemetry.
     - ``create_gripper_audit()`` / ``gripper_audit_boundary(audit)``: optional cycle audit.
+    - ``inspect_reward_status()``: optional read-only live reward progress snapshot.
     """
 
     def reset(self, seed: int, *, deadline: float, instruction: str | None = None) -> Feedback: ...

@@ -632,7 +632,32 @@ def _extract_error_values(exec_map, field):
     return None, f"missing measured {field}"
 
 
-def evaluate_deterministic_gate(gate, execution, progress, observation, *, actions=None) -> dict:
+def _arm_has_measured_contact(arm, exec_map, prog_map, obs_map) -> bool:
+    """Return True when execution, progress, or live observation confirms physical object contact on ``arm``."""
+    if exec_map.get("contact_confirmed") is True:
+        return True
+    obs_contacts = exec_map.get("observed_contacts")
+    if isinstance(obs_contacts, list):
+        for row in obs_contacts:
+            if isinstance(row, dict) and (arm is None or row.get("arm") == arm):
+                return True
+    summary = _mapping(obs_map.get("active_contacts_summary"))
+    held = _mapping(summary.get("held"))
+    if arm is not None and _nonempty_str(held.get(arm)):
+        return True
+    arm_contacts = _mapping(summary.get("arm_contacts"))
+    if arm is not None and isinstance(arm_contacts.get(arm), list) and len(arm_contacts[arm]) > 0:
+        return True
+    for obj in _mapping(prog_map.get("objects")).values():
+        arm_state = _mapping(_mapping(obj).get("arms")).get(arm) if arm is not None else None
+        if isinstance(arm_state, dict):
+            tfc = _mapping(arm_state.get("two_finger_contact")).get("status")
+            if tfc == "confirmed":
+                return True
+    return False
+
+
+def evaluate_deterministic_gate(gate, execution, progress, observation, *, actions=None, next_actions=None) -> dict:
     """Evaluate a deterministic group gate fail-closed against execution, progress, and observation."""
     if not isinstance(gate, dict):
         return {
@@ -736,6 +761,33 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
                     worst = max(values)
                     if worst > float(limit):
                         failures.append(f"{pred_name}: measured {worst:.6g} exceeds limit {float(limit):.6g}")
+
+    # Guard against bare closing gripper actions (no contact_label and no explicit holding/contact
+    # predicate) silently continuing into a subsequent pose/navigate group on an air-grasp.
+    explicit_contact_gate = bool(
+        has_holding
+        or gate.get("require_two_jaw_contact") is True
+        or gate.get("require_independent_lift") is True
+    )
+    if (
+        not explicit_contact_gate
+        and isinstance(actions, list)
+        and isinstance(next_actions, list)
+        and any(isinstance(a, dict) and a.get("kind") in ("pose", "navigate") for a in next_actions)
+    ):
+        for action in actions:
+            if not isinstance(action, dict) or action.get("kind") != "gripper":
+                continue
+            opening = action.get("opening")
+            if not isinstance(opening, (int, float)) or isinstance(opening, bool) or float(opening) >= 0.5:
+                continue
+            arm_name = _nonempty_str(action.get("arm"))
+            checked.append("closing_gripper_contact")
+            if not _arm_has_measured_contact(arm_name, exec_map, prog_map, obs_map):
+                failures.append(
+                    f"closing_gripper_contact: {arm_name or 'gripper'} closed to opening={float(opening):.3g} "
+                    "with no measured object contact before next motion group"
+                )
 
     if not checked:
         failures.append("no_predicates_checked: gate must specify at least one active predicate")

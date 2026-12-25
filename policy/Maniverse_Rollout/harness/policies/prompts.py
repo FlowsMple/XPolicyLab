@@ -200,6 +200,20 @@ def operating_notes(context, tools):
             "or assign a JSON-serializable `output`; failed calls raise ProgramToolError "
             "and remembered candidate_ids and cached measurements stay valid on the same tick."
         )
+    obs_reward_status = (
+        context.get("observation", {}).get("reward_status")
+        if isinstance(context.get("observation"), dict)
+        else None
+    )
+    if context.get("reward_spec") or isinstance(obs_reward_status, dict):
+        notes.append(
+            "Upstream evaluator details are exposed directly: use `reward_spec` (exact task.py stage order, "
+            "joint/pose thresholds, target bay/recess assignments, and forbidden query/forbid rules) together with "
+            "live `observation.reward_status` (`completed_check_stages`/`total_check_stages` and per-condition "
+            "`passed` flags for `current_stage`). Satisfy every condition of the current stage before moving on. "
+            "If `observation.reward_status.env_failed` is true (an irreversible forbid/query constraint was tripped), "
+            "stop retrying and immediately call `end_attempt(outcome='blocked')` citing the breached constraint."
+        )
     if "plan_pick_and_place" in by_name:
         notes.append(
             "For rigid pick-and-place, prefer plan_pick_and_place (batched in parallel for multiple objects "

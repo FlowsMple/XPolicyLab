@@ -276,6 +276,63 @@ def _execution_succeeded(res: Any) -> bool:
     return True
 
 
+def _planar_yaw_from_quat(quat_wxyz: list[float] | tuple[float, ...]) -> float:
+    w, x, y, z = [float(v) for v in quat_wxyz]
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    if n < 1e-12:
+        return 0.0
+    w, x, y, z = w / n, x / n, y / n, z / n
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def _upright_pose7(x: float, y: float, z: float, yaw_rad: float) -> list[float]:
+    half = 0.5 * float(yaw_rad)
+    return [
+        round(float(x), 6),
+        round(float(y), 6),
+        round(float(z), 6),
+        round(math.cos(half), 7),
+        0.0,
+        0.0,
+        round(math.sin(half), 7),
+    ]
+
+
+def _navigate_target_pose7(action: dict[str, Any], execution: Any = None) -> list[float] | None:
+    """Resolve an absolute 7D target base pose from a navigate action (returns None for relative/key_point)."""
+    if _is_finite_seq(action.get("target_pose"), 7):
+        raw = [float(v) for v in action["target_pose"]]
+        return _upright_pose7(raw[0], raw[1], raw[2], _planar_yaw_from_quat(raw[3:]))
+    if _is_finite_seq(action.get("target_xy_yaw"), 3):
+        x, y, yaw = [float(v) for v in action["target_xy_yaw"]]
+        z = 0.0
+        if isinstance(execution, dict):
+            for key in ("target_base_pose", "measured_base_pose"):
+                val = execution.get(key)
+                if _is_finite_seq(val, 7):
+                    z = float(val[2])
+                    break
+        return _upright_pose7(x, y, z, yaw)
+    return None
+
+
+def _match_nav_anchor(
+    target_pose7: list[float],
+    nav_anchors: list[tuple[list[float], str]],
+) -> str | None:
+    t_yaw = _planar_yaw_from_quat(target_pose7[3:])
+    for cand_pose, label in reversed(nav_anchors):
+        dx = float(cand_pose[0]) - float(target_pose7[0])
+        dy = float(cand_pose[1]) - float(target_pose7[1])
+        if math.hypot(dx, dy) > 0.03:
+            continue
+        c_yaw = _planar_yaw_from_quat(cand_pose[3:])
+        dyaw = abs(math.atan2(math.sin(c_yaw - t_yaw), math.cos(c_yaw - t_yaw)))
+        if math.degrees(dyaw) <= 5.0:
+            return label
+    return None
+
+
 def _build_symbolic_step(
     action: dict[str, Any],
     *,
@@ -283,6 +340,8 @@ def _build_symbolic_step(
     candidates_by_id: dict[str, dict[str, Any]],
     placements_by_id: dict[str, dict[str, Any]],
     timeline: list[tuple[int, dict[str, list[float]]]],
+    nav_anchors: list[tuple[list[float], str]] | None = None,
+    execution: Any = None,
 ) -> dict[str, Any] | None:
     kind = action.get("kind")
     if not isinstance(kind, str) or kind not in SUPPORTED_STEP_KINDS:
@@ -424,7 +483,21 @@ def _build_symbolic_step(
             return step
         return dict(action)
 
-    # Direct symbolic primitives: articulate, disengage, gripper, hand, home, navigate, etc.
+    if kind == "navigate":
+        step = dict(action)
+        tpose7 = _navigate_target_pose7(action, execution)
+        if tpose7 is not None:
+            step["target_pose"] = tpose7
+            step.pop("target_xy_yaw", None)
+            matched = _match_nav_anchor(tpose7, nav_anchors or [])
+            if matched:
+                anc_pose = _pose_at_tick(timeline, before_tick, matched)
+                if anc_pose is not None:
+                    step["anchor_label"] = matched
+                    step["relative_base_pose"] = relative_pose(anc_pose, tpose7)
+        return step
+
+    # Direct symbolic primitives: articulate, disengage, gripper, hand, home, etc.
     return dict(action)
 
 
@@ -489,6 +562,7 @@ def extract_symbolic_plan(
     timeline = _load_object_pose_timeline(ep_dir)
     candidates_by_id: dict[str, dict[str, Any]] = {}
     placements_by_id: dict[str, dict[str, Any]] = {}
+    nav_anchors: list[tuple[list[float], str]] = []
     raw_steps: list[tuple[int, dict[str, Any]]] = []
 
     for line in decisions_path.read_text(encoding="utf-8").splitlines():
@@ -507,6 +581,17 @@ def extract_symbolic_plan(
                 placements_by_id,
             )
             continue
+        if event == "result" and tool == "propose_base_pose":
+            res_doc = row.get("result") or {}
+            inp_doc = row.get("input") or {}
+            if isinstance(res_doc, dict) and "rejected" not in res_doc:
+                lbl = res_doc.get("label") or (inp_doc.get("label") if isinstance(inp_doc, dict) else None)
+                cands = res_doc.get("candidates")
+                if isinstance(lbl, str) and lbl and isinstance(cands, list):
+                    for cand in cands:
+                        if isinstance(cand, dict) and _is_finite_seq(cand.get("base_pose"), 7):
+                            nav_anchors.append(([float(v) for v in cand["base_pose"]], lbl))
+            continue
 
         if event == "group_result":
             before = int(row.get("before_tick") or 0)
@@ -522,10 +607,13 @@ def extract_symbolic_plan(
                     candidates_by_id=candidates_by_id,
                     placements_by_id=placements_by_id,
                     timeline=timeline,
+                    nav_anchors=nav_anchors,
+                    execution=res,
                 )
                 if step is not None:
                     raw_steps.append((before, step))
             candidates_by_id.clear()
+            nav_anchors.clear()
         elif event == "result" and tool == "move":
             before = int(row.get("before_tick") or 0)
             after = int(row.get("after_tick") or 0)
@@ -543,10 +631,13 @@ def extract_symbolic_plan(
                     candidates_by_id=candidates_by_id,
                     placements_by_id=placements_by_id,
                     timeline=timeline,
+                    nav_anchors=nav_anchors,
+                    execution=res,
                 )
                 if step is not None:
                     raw_steps.append((before, step))
             candidates_by_id.clear()
+            nav_anchors.clear()
 
     # Post-pass: anchor `pose` steps to relevant object/support frames (handles both
     # pick->place transit poses and multi-group raw_pose_chain from plan_pick_and_place).
@@ -633,6 +724,27 @@ def extract_symbolic_plan(
                                 break
                 if anchor_target:
                     step = _anchor_pose_step(step, before, anchor_target)
+        elif step.get("kind") == "navigate" and "anchor_label" not in step and _is_finite_seq(step.get("target_pose"), 7):
+            # Anchor absolute navigate steps to the immediately following manipulation target/support.
+            nav_anchor = None
+            for _next_before, nxt in raw_steps[idx + 1 : idx + 5]:
+                if nxt.get("kind") == "navigate":
+                    break
+                for key in ("support_label", "label", "anchor_label", "carry_label"):
+                    val = nxt.get(key)
+                    if isinstance(val, str) and val:
+                        nav_anchor = val
+                        break
+                if nav_anchor:
+                    break
+            if nav_anchor:
+                anc_pose = _pose_at_tick(timeline, before, nav_anchor)
+                if anc_pose is not None:
+                    step = {
+                        **step,
+                        "anchor_label": nav_anchor,
+                        "relative_base_pose": relative_pose(anc_pose, list(step["target_pose"])),
+                    }
         steps.append(step)
 
     plan: dict[str, Any] = {
