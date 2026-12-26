@@ -24,7 +24,7 @@ from .runtime.program_tool import (
     program_tool_declaration,
 )
 from .runtime.progress import MotionFailures, PhysicalProgress
-from .runtime.experience import aligned_boundaries, previous_record, replay_seconds_per_tick, stage_budget
+from .runtime.experience import aligned_boundaries, previous_record, replay_menu, replay_seconds_per_tick, stage_budget
 from .runtime.query_context import (
     CurrentTickQueries, PLANNING_TOOLS, READ_QUERY_RESULT, arguments_key,
     planning_evidence, visible_plans, visible_rows,
@@ -1838,6 +1838,13 @@ class Episode:
             unchanged = self.motion_failures.unchanged_progress()
             if unchanged:
                 context["repeated_motion_without_reward_change"] = unchanged
+            if self._rejected_candidate_preflights:
+                # These are rejected plans at this exact state, never executed actions.
+                failures = list(self._rejected_candidate_preflights.values())[-4:]
+                context["screened_out_at_current_tick"] = [
+                    {k: v for k, v in self._condense_candidate_rejection(None, screen).items()
+                     if k not in ("id", "feasible")} for screen in failures
+                ]
             repeated = self.motion_failures.warning()
             if repeated:
                 context["repeated_motion_failure"] = repeated
@@ -1853,7 +1860,22 @@ class Episode:
             if retry_plan is not None:
                 context["retry_plan"] = retry_plan
             if self._prev_context is not None:
-                context["previous_attempt"] = self._prev_context
+                history = replay_menu(self._prev_context, self._branch_steps, self._replay_rate,
+                                      self.deadline - time.monotonic(), self.ticks)
+                if history:
+                    context["previous_attempt"] = history
+                # Keep the original validators as a second line of defense.
+                steps = history.get("replayable_steps")
+                if self.ticks or steps == []:
+                    tools = [t for t in tools if t.name != "replay_previous_steps"]
+                elif steps and len(steps) < len(self._branch_steps):
+                    for pos, tool in enumerate(tools):
+                        if tool.name == "replay_previous_steps":
+                            props = tool.schema["properties"]
+                            arg = {**props["up_to_step"], "enum": steps}
+                            schema = {**tool.schema, "properties": {**props, "up_to_step": arg}}
+                            tools[pos] = Tool(tool.name, tool.description, schema)
+                            break
             if self.batch_results:
                 context["query_results"] = self.batch_results
                 previous = self.batch_results[0]["request"]

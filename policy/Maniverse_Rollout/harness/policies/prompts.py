@@ -333,6 +333,13 @@ def operating_notes(context, tools):
                          "subgoal when it would resolve a specific uncertainty. Complete every part of the task, "
                          "including any required result beyond the end of the clip.")
 
+    if context.get("screened_out_at_current_tick"):
+        notes.append(
+            "Screened-out candidates did not move the robot. Reuse the current measurements. "
+            "For the reported link and obstacle, change the approach corridor or orientation before "
+            "resubmitting. Avoid a redundant retreat to an already occupied pose. Check new clearance "
+            "with a preview when available, then execute only the shortest feasible approach."
+        )
     rejected_moves = context.get("rejected_moves_at_current_tick", ())
     receipts = list(current_planning_receipts(context, by_name))
     for name, result in receipts:
@@ -741,7 +748,7 @@ def prepare_decision_inputs(
                          "short probes, remeasure poses and never reuse previous candidate IDs.")
         if context.get("previous_attempt"):
             prev_hints = [
-                "Previous failed attempt trajectory and video metadata are provided in `previous_attempt`, "
+                "Prior failure evidence is provided in `previous_attempt`, "
                 "and the previous failure cause and suggestions are in `retry_plan`."
             ]
             if any(getattr(t, "name", None) == "inspect_failed_video" for t in tools):
@@ -754,7 +761,8 @@ def prepare_decision_inputs(
                     "Choose from previous_attempt.replayable_steps if present. The optional recommended_step "
                     "preserves recorded progress and still needs live verification. Check the video and measurements "
                     "first. Choose the earliest clean boundary preserving the best confirmed progress. "
-                    "Use estimated_seconds_per_tick and the remaining decision time to check the cost. "
+                    "Use boundary_examples to compare measured progress, tick and estimated_seconds_per_tick. "
+                    "Decide before the first new move. Never replay a failed tail to regain elapsed time. "
                     "Avoid rewinding past already-recovered early events. Skip replay when it restores "
                     "no useful progress or repeats the same failure."
                 )

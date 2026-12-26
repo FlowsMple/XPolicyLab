@@ -110,6 +110,40 @@ def previous_record(source):
             "measured": list(measured), "rejections": list(rejected)}
 
 
+def replay_menu(previous, points, rate, remaining, tick):
+    """Expose affordable, measured options only until the first command changes state."""
+    if tick:
+        return {k: previous[k] for k in ("videos", "measured", "rejections") if previous.get(k)}
+    if not points:
+        return previous
+    budget = max(0., remaining / 2)
+    choices = {i: p["after_tick"] for i, p in points.items()
+               if not rate or p["after_tick"] * rate <= budget}
+    view = {**previous, "replayable_steps": list(choices), "replayable_max_step": max(choices, default=0),
+            "replay_budget_seconds": round(budget, 2)}
+    preferred = view.get("recommended_step")
+    if preferred not in choices:
+        view.pop("recommended_step", None)
+    # Summarize the low-cost, high-progress and latest alternatives without
+    # renumbering action indices or sending another full history.
+    samples = []
+    for i in dict.fromkeys((min(choices, default=None), preferred, max(choices, default=None))):
+        if i is None or i not in choices:
+            continue
+        row = {"step": i, "tick": choices[i]}
+        if rate:
+            row["estimated_seconds"] = round(choices[i] * rate, 2)
+        receipt = previous["trajectory"][i - 1].get("receipt")
+        progress = receipt.get("reward_progress") if isinstance(receipt, dict) else None
+        if isinstance(progress, dict):
+            row["progress"] = {k: progress[k] for k in (
+                "completed_check_stages", "completed_final_checks", "current_stage_passed",
+                "current_stage_total") if type(progress.get(k)) is int}
+        samples.append(row)
+    view["boundary_examples"] = samples
+    return view
+
+
 def replay_seconds_per_tick(source):
     """Estimate physical work from a previous measured prefix or local motion."""
     try:
