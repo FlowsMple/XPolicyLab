@@ -1185,6 +1185,31 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
             self.assertIn("premature_end_attempt", notes)
             self.assertIn("Budget discipline", notes)
 
+    def test_round18_assess_grasp_batching_and_zero_tick_dribble_escalation(self):
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick"]}}})
+        assess_tool = Tool("assess_grasp", "Assess", {"type": "object"})
+        # 1. assess_grasp note teaches ONE execute_program + check_path=False pre-filter + raising point_m[2]
+        notes_base = "\n".join(operating_notes({"native_tick": 0}, [move_tool, assess_tool]))
+        self.assertIn("check_path=False", notes_base)
+        self.assertIn("execute_program", notes_base)
+        self.assertIn("raise point_m[2]", notes_base)
+
+        # 2. same_tick_planning_turns=3 with accepted=False receipt escalates cleanly
+        notes_rej = "\n".join(operating_notes({
+            "native_tick": 500,
+            "same_tick_planning_turns": 3,
+            "planning_queries_at_current_tick": [{"tool": "assess_grasp", "accepted": False}],
+        }, [move_tool, assess_tool]))
+        self.assertIn("advanced zero ticks amid rejections", notes_rej)
+        self.assertIn("check_path=False", notes_rej)
+
+        # 3. same_tick_planning_turns=4 even with no explicit rejections triggers zero-tick dribble warning
+        notes_dribble = "\n".join(operating_notes({
+            "native_tick": 500,
+            "same_tick_planning_turns": 4,
+        }, [move_tool, assess_tool]))
+        self.assertIn("4 consecutive turns at tick 500 advanced zero physics ticks", notes_dribble)
+
 
 if __name__ == "__main__":
     unittest.main()

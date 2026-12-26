@@ -268,8 +268,16 @@ def operating_notes(context, tools):
                      "fresh pick candidate for approach, closure and test lift. For a moving target, "
                      "check drift over the approach time.")
     if not fresh_lift and "pose" in kinds and "assess_grasp" in by_name:
-        notes.append("Screen a custom grasp with assess_grasp before a raw pose. Change jaw axis or "
-                     "contact site on contact_near_gripper_aperture_limit or contact_exceeds_gripper_aperture.")
+        notes.append(
+            "Screen a custom grasp with assess_grasp before a raw pose. Change jaw axis or contact site on "
+            "contact_near_gripper_aperture_limit or contact_exceeds_gripper_aperture. When screening multiple "
+            "custom grasp sites/axes (e.g. on smooth/curved items where propose_edge_grasp returns empty), NEVER "
+            "dribble 1–2 direct assess_grasp(check_path=True) calls per LLM turn—batch a compact grid of "
+            "(point_m, tool_axis, jaw_axis) inside ONE execute_program using check_path=False first (fast geometry "
+            "screen), then run check_path=True only on the top 1–2 geometry-clear candidates and break on the first "
+            "accepted=True; if finger_fixture_collision hits the support below, raise point_m[2] by +5..+15 mm or "
+            "tilt tool_axis rather than retrying at center-of-mass height."
+        )
     if not fresh_lift and "propose_placement" in by_name:
         notes.append("For a delivery with a constrained landing, screen the destination before choosing "
                      "a grip. Leave room for the holding hand at entry, release and withdrawal.")
@@ -595,15 +603,26 @@ def operating_notes(context, tools):
         )
     same_tick_turns = context.get("same_tick_planning_turns")
     has_tick_rejections = bool(rejected_moves) or any(
-        isinstance(r, dict) and (r.get("rejected") or isinstance(r.get("rejection"), dict))
+        isinstance(r, dict) and (
+            r.get("rejected") or isinstance(r.get("rejection"), dict)
+            or r.get("accepted") is False or r.get("feasible") is False
+        )
         for _, r in receipts
     )
     if isinstance(same_tick_turns, int) and same_tick_turns >= 3 and has_tick_rejections:
         notes.append(
             f"{same_tick_turns} turns at tick {tick} advanced zero ticks amid rejections. Stop tuning minor "
-            "variations of the same blocked pose/route; switch strategy—move to open workspace clear of robot "
+            "variations or dribbling 1–2 planning/assess_grasp queries per LLM turn—consolidate any remaining "
+            "grid search into ONE execute_program (fast geometry pre-filter check_path=False before path check, "
+            "breaking on first feasible) or switch strategy: move to open workspace clear of robot "
             "torso/crossbar/obstacles, decompose a large reorientation into lay-on-side + regrasp or bimanual "
             "handoff, or switch arms."
+        )
+    elif isinstance(same_tick_turns, int) and same_tick_turns >= 4:
+        notes.append(
+            f"{same_tick_turns} consecutive turns at tick {tick} advanced zero physics ticks. Stop dribbling "
+            "1–2 planning or read queries per LLM turn—batch remaining geometry/IK screening inside ONE "
+            "execute_program (breaking on the first feasible candidate) and submit an action to advance physics."
         )
     tick_budget = context.get("planning_budget_at_current_tick")
     if isinstance(tick_budget, dict):
