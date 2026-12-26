@@ -199,6 +199,13 @@ def operating_notes(context, tools):
     tick = context.get("native_tick", context.get("observation", {}).get("native_tick"))
     fresh_lift = has_fresh_lift(progress, tick)
     notes = []
+    if "hand" in kinds:
+        notes.append(
+            "Dexterous crowded-item & drop-off safety: NEVER use side-approach power_wrap (neither via "
+            "propose_hand_grasp nor manual kind='hand' preshape='power_wrap') on clustered small items "
+            "(<3 cm spacing or <=6.5 cm tall) or items near table/counter drop-offs; use top-down "
+            "precision_pinch/tripod_pinch starting from the outermost exposed item."
+        )
     if "execute_program" in by_name:
         notes.append(
             "Batch dependent read/planning queries in execute_program via tools.<name>(**kwargs) rather than "
@@ -461,8 +468,10 @@ def operating_notes(context, tools):
     if "moving_link_lacks_thin_push_surface" in rejected:
         notes.append(
             "moving_link_lacks_thin_push_surface: this articulated link cannot be pushed via propose_edge_grasp("
-            "contact_mode='push'). Switch to grasp/clamp mode (omit contact_mode='push'), compute_grasp/assess_grasp "
-            "on an edge/handle, or a screened closed-jaw raw pose push against the link's outer face."
+            "contact_mode='push'). When closing a wide-open (>=60 deg) hinged door/panel/lid, skip "
+            "propose_edge_grasp and dual-finger articulate altogether—close empty jaws (opening=0) and sweep "
+            "the outer face along the closing arc via screened pose(contact_label=...), then finish with a "
+            "short perpendicular press; otherwise use grasp/clamp mode (omit contact_mode='push') or compute_grasp."
         )
     if "support_motion_requires_rigid_target" in rejected:
         notes.append(
@@ -495,17 +504,26 @@ def operating_notes(context, tools):
     if ("hand_contact_on_moving_link_required" in rejected
             or "two_loaded_fingertips_on_moving_link_required" in rejected):
         notes.append(
-            "articulate requires measured loaded contact on the joint's moving link first. Establish contact on the "
-            "moving link's lip/tab via touch or pick(test_lift=False) and verify active_contacts_summary shows the "
-            "moving link (or use a screened direct pose(contact_label=...) push along the opening tangent) before "
-            "calling articulate."
+            "articulate requires measured loaded contact on the joint's moving link first. When closing a "
+            "wide-open (>=60 deg) hinged door/panel, skip propose_edge_grasp and articulate—sweep the outer face "
+            "along the closing arc with closed jaws (opening=0, screened pose(contact_label=...)) then press "
+            "perpendicularly to seat. For opening/pulling, establish contact on the moving link's lip/tab via "
+            "touch or pick(test_lift=False) and verify active_contacts_summary shows the moving link before calling articulate."
         )
     if "joint_progress_mismatch" in rejected:
-        notes.append(
-            "joint_progress_mismatch: wrist motion did not advance the joint (contact slipped off the moving link or "
-            "slid an unfixed base). Verify rotation sign from axis_env, switch from top-edge friction to a positive "
-            "under-lip/side catch face, and brace an unfixed base with the opposite arm."
-        )
+        if "hand" in kinds:
+            notes.append(
+                "joint_progress_mismatch: wrist motion did not advance the joint (contact slipped off the moving "
+                "link or slid an unfixed base). Stop looping open-hand top-surface touch after 1–2 misses—verify "
+                "rotation sign from axis_env and pivot to a compliant power_wrap/hook/scoop lift on the handle or "
+                "under-lip front rim while bracing an unfixed light base with the opposite arm."
+            )
+        else:
+            notes.append(
+                "joint_progress_mismatch: wrist motion did not advance the joint (contact slipped off the moving "
+                "link or slid an unfixed base). Verify rotation sign from axis_env, switch from top-edge friction "
+                "to a positive under-lip/side catch face, and brace an unfixed base with the opposite arm."
+            )
     if "direct_path_obstacle_collision" in rejected or "navigation_unexpected_contact" in rejected:
         notes.append(
             "Base direct-path collision or unexpected contact: stop repeating direct=true straight-line strafes or "

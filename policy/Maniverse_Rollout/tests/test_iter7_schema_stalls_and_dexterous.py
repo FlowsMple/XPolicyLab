@@ -1210,6 +1210,34 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         }, [move_tool, assess_tool]))
         self.assertIn("4 consecutive turns at tick 500 advanced zero physics ticks", notes_dribble)
 
+    def test_round19_dexterous_safety_lid_pivot_and_wide_door_closing_notes(self):
+        # 1. Dexterous hand upfront note forbids side-approach power_wrap on clustered/drop-off items
+        #    and joint_progress_mismatch pivots from top-surface touch to compliant power_wrap/hook lift
+        hand_move = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick", "hand", "touch", "articulate"]}}})
+        hand_notes = "\n".join(operating_notes({
+            "native_tick": 100,
+            "recent_decisions": [{
+                "tool": "submit_trajectory",
+                "before_tick": 50,
+                "after_tick": 100,
+                "result": {"groups": [{"interrupted": "joint_progress_mismatch"}]},
+            }],
+        }, [hand_move]))
+        self.assertIn("Dexterous crowded-item & drop-off safety", hand_notes)
+        self.assertIn("precision_pinch", hand_notes)
+        self.assertIn("Stop looping open-hand top-surface touch", hand_notes)
+        self.assertIn("compliant power_wrap/hook/scoop lift", hand_notes)
+
+        # 2. Parallel-jaw wide-open hinged door closing skips propose_edge_grasp & articulate
+        jaw_move = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick", "gripper", "articulate"]}}})
+        jaw_notes = "\n".join(operating_notes({
+            "native_tick": 200,
+            "rejected_moves_at_current_tick": [{"rejected": "two_loaded_fingertips_on_moving_link_required"}],
+        }, [jaw_move]))
+        self.assertNotIn("Dexterous crowded-item & drop-off safety", jaw_notes)
+        self.assertIn("wide-open (>=60 deg) hinged door/panel", jaw_notes)
+        self.assertIn("skip propose_edge_grasp and articulate", jaw_notes)
+
 
 if __name__ == "__main__":
     unittest.main()

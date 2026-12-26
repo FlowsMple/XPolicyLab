@@ -5,7 +5,7 @@ description: 沿平面支撑推移、扫出或顶出刚体（如用闭合夹爪�
 
 # 沿支撑面推移刚体
 
-面对宽薄超开度物体（如书本、平板）、紧贴支撑面的扁平件，或位于抽屉、层板、凹槽等顶部有障碍的物体时，优先先将空爪闭合（`move(kind="gripper", opening=0)`）缩小末端轮廓，将闭合夹爪置于物体侧面或后方竖直端面外侧（指尖高度位于物体厚度中段、高于支撑面约 3–6 mm），沿水平方向对侧面施以刚性侧推将物体推向**距离最近**的开阔台沿（优先最近边而非绕去深处远边），形成 4–8 cm 悬挑或移出顶盖遮挡后再撤腕张爪、转入 `verify-grasp-and-transfer` 夹取（例如宽薄件探出台沿后沿竖直闭合轴夹持厚度）。**严禁**从上方轻压顶面靠摩擦水平拖拉平滑或高摩擦扁平件（几乎零位移且极易触发 `effect_not_achieved` 或 `no_ik_solution`）。若目标为宽薄多连杆铰接组件，整件 `carry_label` 搬运要求所有关节处于硬限位且夹指同时压住全部连杆，应先将活动关节合拢/推至硬限位，再在 `propose_support_motion` 报 `support_motion_requires_rigid_target` 时直接用空闭爪（`opening=0`，不夹持）经 `preview_motion` 预检后执行水平侧推 `pose(contact_label=...)` 推至台沿悬挑，最后从悬挑处同时对夹全部连杆。
+面对宽薄超开度物体（如书本、平板）、紧贴支撑面的扁平件，或位于抽屉、层板、凹槽等顶部有障碍的物体时，优先先将空爪闭合（`move(kind="gripper", opening=0)`）缩小末端轮廓，将闭合夹爪置于物体侧面或后方竖直端面外侧（指尖高度位于物体厚度中段、高于支撑面约 3–6 mm），先核对物体到各开放桌沿的距离与机械臂肩距，**明确选择距离最近、无遮挡且机械臂全程可达的开阔台沿**（切忌舍近求远长距离推向远侧边缘导致中途反复 `no_ik_solution` 或耗尽步数），沿水平方向对侧面施以刚性侧推形成 4–8 cm 悬挑或移出顶盖遮挡后再撤腕张爪、转入 `verify-grasp-and-transfer` 夹取（例如宽薄件探出台沿后沿竖直闭合轴夹持厚度）。**严禁**从上方轻压顶面靠摩擦水平拖拉平滑或高摩擦扁平件（几乎零位移且极易触发 `effect_not_achieved` 或 `no_ik_solution`）。若目标为宽薄多连杆铰接组件，整件 `carry_label` 搬运要求所有关节处于硬限位且夹指同时压住全部连杆，应先将活动关节合拢/推至硬限位，再优先尝试 `propose_support_motion`（若报 `support_motion_requires_rigid_target` 或无候选，则直接用空闭爪 `opening=0`、不夹持，经 `preview_motion` 预检后沿最近可达边执行水平侧推 `pose(contact_label=...)` 推至台沿悬挑），最后从悬挑处同时对夹全部连杆。
 
 有 `propose_support_motion` 时，传入物体、支撑物、手臂和指向出口的 `outward_env`。先看当前支撑边的 `geometry.overhang_m`、`overhead_clearance_m`、下指空间和夹爪开度，负值表示物体仍在边缘内。比较候选的推点、转向和净空。摩擦与位移预测只用于选试探方向。按候选开度准备夹爪（默认闭合 `opening=0`），用 `preview_motion_input` 检查进场，余下的 `steps` 逐段重新检查。若 `propose_support_motion` 未返回合适候选（如深腔体、低顶盖或自定义侧扫路线），同样先闭合夹爪（`opening=0`），用 `preview_motion` 预检无碰进场位，再按单臂 `pose(contact_label=...)` 分短段往外扫或往外顶。
 
