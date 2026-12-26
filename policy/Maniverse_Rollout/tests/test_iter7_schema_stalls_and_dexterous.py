@@ -960,6 +960,39 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertIn("Allowed: direct, target_xy_yaw", msg)
         self.assertIn("Remove 'position_tolerance_m'", det.get("recovery", ""))
 
+    def test_round13_single_arm_lock_detection_reset_and_operating_note(self):
+        with TemporaryDirectory() as tmp:
+            ep = Episode(object(), None, {"max_ticks": 1000}, Path(tmp), time.monotonic() + 30)
+            state = {
+                "tool_pose": {"left_arm": [0, 0, 1, 1, 0, 0, 0], "right_arm": [0, 0, 1, 1, 0, 0, 0]},
+                "active_contacts_summary": {"held": {}},
+            }
+            # 3 consecutive failures on right_arm while left_arm has 0 execs triggers single_arm_lock_warning
+            for t in (0, 50, 100):
+                ep.observe_execution(
+                    [{"kind": "pose", "arm": "right_arm", "pose": [0.1, 0, 1, 1, 0, 0, 0]}],
+                    {"rejected": "robot_scene_sweep_collision"}, t, t,
+                )
+            warn = ep._single_arm_lock_warning(state)
+            self.assertIsNotNone(warn)
+            self.assertEqual(warn["blocked_arm"], "right_arm")
+            self.assertEqual(warn["idle_arms"], ["left_arm"])
+            self.assertEqual(warn["consecutive_arm_failures"], 3)
+
+            # Prompt emits crisp switch-arm / bimanual-handoff guidance
+            move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick", "place"]}}})
+            notes = "\n".join(operating_notes({"native_tick": 100, "single_arm_lock_warning": warn}, [move_tool]))
+            self.assertIn("Single-arm lock detected: 'right_arm'", notes)
+            self.assertIn("switch to left_arm", notes)
+            self.assertIn("bimanual handoff (right_arm -> left_arm)", notes)
+
+            # Clean execution on left_arm clears right_arm's lock streak
+            ep.observe_execution(
+                [{"kind": "pose", "arm": "left_arm", "pose": [0.2, 0, 1, 1, 0, 0, 0]}],
+                {"arrived": True}, 100, 180,
+            )
+            self.assertIsNone(ep._single_arm_lock_warning(state))
+
 
 if __name__ == "__main__":
     unittest.main()

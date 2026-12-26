@@ -22,7 +22,7 @@ description: 抓取、搬运、交接，以及处理难以直接夹取的物体�
    - **具体执行与核验**：优先阅读 `slide-on-support` 技能并调用 `propose_support_motion`（传入目标、支撑物、手臂与指向出口/边缘的 `outward_env`，默认 `opening=0`）核对 `overhang_m`、`overhead_clearance_m`、`fits_jaw_span`、`edge_pinch` 及推/扫候选；若无直接候选，可在闭爪后用 `preview_motion` 预检无碰进场位，再通过单臂 `move(kind="pose", contact_label=<目标>, expected_effect=...)` 分短段扫/顶并逐段复测位姿、外露量与支撑，防止顶落或挤碰障碍。移动底盘机器人若因停靠偏斜导致探入受阻，先按 `navigate-and-dock` 对正开口再操作；多指灵巧手按 `dexterous-hand-manipulation` 使用 `scoop` / `push_point` / `flat_palm` 移至边缘后再捏取。
 2. **结合双臂交接（handoff）或支撑面中转重抓**：
    - 任何不好直接夹取或一次难送达的物体，若某只手只能从边缘/偏角勉强抓出，或当前抓姿不利于后续搬运、翻转与放置，先将其移至开阔公共工作区再做 **handoff**（调用 `propose_handover`，或配合 `propose_grasp` / `propose_edge_grasp` 的 `holding_arm` 筛选接手抓法），由另一只手从更稳妥的部位接手；
-   - 若空中交接净空不足，也可先将物体扫、拖或暂放到两手均易达的开阔稳定支撑面上，确认稳妥后松手换抓点、换闭合轴或换另一只手重抓；向台沿扫出或顶出物体时，必要时可让另一只手提前在外缘接应承托，防止倾翻掉落。
+   - 若空中交接净空不足，也可先将物体扫、拖或暂放到两手均易达的开阔稳定支撑面上，确认稳妥后松手换抓点、换闭合轴或换另一只手重抓；向台沿扫出或顶出物体时，必要时可让另一只手提前在外缘接应承托，防止倾翻掉落。**当单臂带载跨中线绕过立盖、隔板或机身向对侧落点输送时，若首次跨侧路线即报 `robot_scene_sweep_collision` / `carried_object_path_obstructed`，不要连续多回合硬调跨侧 `via_poses`——立刻将物体暂放于中线开阔处（或调用 `propose_handover`）改由目标同侧的另一臂接手完成交付。**
 3. **倒置物体翻转与大角度换向（禁止拉入机身/横梁下方硬拧）**：
    - 需要将倒置或侧卧物体翻转约 180° 摆正时，优先选择侧向抓点以便单次平滑转腕即可翻正；若采用顶抓且单臂无法在开阔区一步转正，**切忌**把持物手向机器人机身、立柱或横梁下方回拉硬转（极易反复触发 `carried_object_path_obstructed`、`robot_scene_sweep_collision` 与 `object_slip`）。
    - 始终将物体保持在开阔工作区上方，把约 180° 大角度翻转拆成两步完成：

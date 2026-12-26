@@ -558,6 +558,17 @@ def operating_notes(context, tools):
                 f"object via closed-jaw lateral push, use an open hinged handle/lever, swap arms/standoff, or screen "
                 f"a targeted pose via {targeted})."
             )
+    arm_lock = context.get("single_arm_lock_warning")
+    if isinstance(arm_lock, dict) and arm_lock.get("blocked_arm") and arm_lock.get("idle_arms"):
+        b_arm = arm_lock["blocked_arm"]
+        idle = arm_lock["idle_arms"]
+        streak = arm_lock.get("consecutive_arm_failures", 3)
+        notes.append(
+            f"Single-arm lock detected: {b_arm!r} hit {streak} consecutive rejections/failures while "
+            f"{', '.join(idle)} is idle. Stop looping on {b_arm!r}—switch to {idle[0]} for near-side/opposite-side "
+            "access (e.g. hinge-side door or compartment wall clearance), or stage any held item on open support for "
+            f"a quick bimanual handoff ({b_arm} -> {idle[0]}) instead of reaching across obstacles or dividers."
+        )
     return list(dict.fromkeys(notes))
 
 

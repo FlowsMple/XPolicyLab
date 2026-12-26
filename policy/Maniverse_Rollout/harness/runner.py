@@ -284,6 +284,8 @@ class Episode:
         self._articulated_initial_pos = {}
         self._articulated_link_ops = {}
         self._empty_proposal_streak = {}
+        self._arm_exec_counts = {}
+        self._arm_fail_streak = {}
 
     def _reset_tick_planning_spend(self):
         self.tick_heavy_calls = 0
@@ -484,6 +486,8 @@ class Episode:
             self.query_cache.clear()
         self.placement_previews.clear()
         self._empty_proposal_streak.clear()
+        self._arm_exec_counts.clear()
+        self._arm_fail_streak.clear()
         self._reset_tick_planning_spend()
         verification = dict(res.get("prefix_verification") or {})
         if verification.get("status") != "failed":
@@ -722,6 +726,36 @@ class Episode:
             })
         return drifts
 
+    def _single_arm_lock_warning(self, state):
+        """Detect one arm looping on repeated failures while an opposite arm sits idle."""
+        if not isinstance(state, dict) or not self._arm_fail_streak:
+            return None
+        tool_pose = state.get("tool_pose")
+        all_arms = sorted(a for a in tool_pose if isinstance(a, str)) if isinstance(tool_pose, dict) else []
+        if len(all_arms) < 2:
+            return None
+        contacts = state.get("active_contacts_summary") if isinstance(state.get("active_contacts_summary"), dict) else {}
+        held = contacts.get("held") if isinstance(contacts.get("held"), dict) else (
+            state.get("held") if isinstance(state.get("held"), dict) else {}
+        )
+        worst_arm, worst_streak = max(self._arm_fail_streak.items(), key=lambda kv: kv[1])
+        if worst_streak < 3 or worst_arm not in all_arms:
+            return None
+        blocked_execs = self._arm_exec_counts.get(worst_arm, 0)
+        idle_arms = [
+            a for a in all_arms
+            if a != worst_arm and not held.get(a)
+            and self._arm_exec_counts.get(a, 0) <= max(1, blocked_execs // 4)
+        ]
+        if not idle_arms:
+            return None
+        return {
+            "blocked_arm": worst_arm,
+            "idle_arms": idle_arms,
+            "consecutive_arm_failures": worst_streak,
+            "arm_exec_counts": {a: self._arm_exec_counts.get(a, 0) for a in all_arms},
+        }
+
     def observe_execution(self, actions, report, before, after, feedback=None):
         actions = resolved_pose_actions(actions, report)
         cost = observed_transfer_timing(actions, report, before, after)
@@ -734,6 +768,28 @@ class Episode:
             sync_progress(self.progress.context())
         if callable(self.compare_recovery):
             self.recovery.observe(actions, report, before, after, self.visible_candidates)
+        has_issue = isinstance(report, dict) and (
+            bool(report.get("rejected")) or bool(report.get("interrupted")) or report.get("arrived") is False
+        )
+        act_arms = sorted({a.get("arm") for a in actions if isinstance(a, dict) and isinstance(a.get("arm"), str)})
+        if before < after:
+            if any(isinstance(a, dict) and a.get("kind") == "navigate" for a in actions):
+                self._arm_fail_streak.clear()
+            for op_arm in act_arms:
+                self._arm_exec_counts[op_arm] = self._arm_exec_counts.get(op_arm, 0) + 1
+                if has_issue:
+                    self._arm_fail_streak[op_arm] = self._arm_fail_streak.get(op_arm, 0) + 1
+                else:
+                    # Clean execution on another arm breaks single-arm lock; clean pick/place/articulate resets own streak
+                    for other_arm in list(self._arm_fail_streak):
+                        if other_arm != op_arm:
+                            self._arm_fail_streak.pop(other_arm, None)
+                    if any(isinstance(a, dict) and a.get("arm") == op_arm
+                           and a.get("kind") in ("pick", "place", "articulate") for a in actions):
+                        self._arm_fail_streak.pop(op_arm, None)
+        elif has_issue:
+            for op_arm in act_arms:
+                self._arm_fail_streak[op_arm] = self._arm_fail_streak.get(op_arm, 0) + 1
         if before < after:
             for action in actions:
                 if not isinstance(action, dict):
@@ -1103,6 +1159,16 @@ class Episode:
                     "rejected": "all_trajectory_candidates_rejected",
                     "rejected_candidates": rejected_candidates,
                 })
+                cand_arms = {
+                    a.get("arm")
+                    for c in plan["candidates"]
+                    for g in (c.get("groups") or ())
+                    for a in (g.get("actions") or ())
+                    if isinstance(a, dict) and isinstance(a.get("arm"), str)
+                }
+                if len(cand_arms) == 1:
+                    sole_arm = next(iter(cand_arms))
+                    self._arm_fail_streak[sole_arm] = self._arm_fail_streak.get(sole_arm, 0) + 1
                 return failure
             groups = selected["groups"]
         else:
@@ -1687,6 +1753,9 @@ class Episode:
             ]
             if repeated_empty:
                 context["repeated_empty_proposals"] = repeated_empty[:4]
+            arm_lock = self._single_arm_lock_warning(observation.state)
+            if arm_lock is not None:
+                context["single_arm_lock_warning"] = arm_lock
             if self.spec.observation.get("navigation") and self.timed_ticks:
                 context["stage_budget"] = stage_budget(context, self.timed_ticks, self.policy.usage["api_calls"],
                                                        self.timing_seconds, self.last_action_kind)
