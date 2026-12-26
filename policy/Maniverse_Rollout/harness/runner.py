@@ -15,7 +15,7 @@ from jsonschema import Draft202012Validator
 from .artifacts import write_json
 from .contracts import (
     Feedback, RejectedAction, RetryablePolicyError, RolloutLimit, Tool, ToolResult,
-    check_running, is_stopped,
+    check_running,
 )
 from .runtime.action_receipt import RECEIPT_LIMIT, compact_action_receipt, resolved_pose_actions
 from .runtime.program_tool import (
@@ -33,7 +33,7 @@ from .runtime.recovery import RecoveryQueue, conditional_pickup_goals, grasp_que
 from .runtime.skills import AGENT_INSTRUCTIONS, applicable_skills, load_skills, skill_catalog, skill_for_prompt, skill_tool
 from .runtime.skill_updates import apply_skill_update, failure_evidence, update_skill_tool
 from .runtime.trajectory import (
-    CHECKPOINT, checkpoint_verdict, evaluate_deterministic_gate, trajectory_tool, validate_groups,
+    CHECKPOINT, checkpoint_verdict, evaluate_deterministic_gate, trajectory_tool,
     validate_trajectory_plan,
 )
 from .runtime.transfer_budget import environment_transfer_timing, observed_transfer_timing
