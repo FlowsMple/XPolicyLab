@@ -740,7 +740,11 @@ def prepare_decision_inputs(
                 prev_hints.append(
                     "At native_tick == 0 you may replay a sampled boundary with replay_previous_steps(up_to_step=k). "
                     "Choose from previous_attempt.replayable_steps if present. Check the video and measurements "
-                    "first. A completed command can still have an unintended effect. Replay consumes ticks."
+                    "first. A completed command can still have an unintended effect. Replay consumes ticks; "
+                    "however, when remaining_ticks is generous and the previous attempt ended on wall_clock_budget "
+                    "after cleanly completing late subgoals (even after an earlier recovered slip or interruption), "
+                    "prefer replaying up to the latest clean boundary preserving those achieved subgoals rather "
+                    "than rewinding past already-recovered early events and redoing solved work."
                 )
             notes.append(" ".join(prev_hints))
         if notes:

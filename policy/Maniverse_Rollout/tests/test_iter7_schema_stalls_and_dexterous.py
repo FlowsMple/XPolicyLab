@@ -1301,6 +1301,23 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertEqual(list(q2.comparisons(compare_seq, remaining_ticks=4000)), [])
         self.assertEqual(q2_calls, [354, 420])
 
+    def test_round22_prefix_replay_preserves_late_clean_subgoals_hint(self):
+        from Maniverse_Rollout.harness.policies.prompts import prepare_decision_inputs
+        replay_tool = Tool("replay_previous_steps", "Replay", {"type": "object", "properties": {"up_to_step": {"type": "integer"}}})
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick"]}}})
+        prepared = prepare_decision_inputs(
+            {
+                "native_tick": 0,
+                "remaining_ticks": 1000000000,
+                "previous_attempt": {"replayable_steps": [5, 10, 20]},
+            },
+            [move_tool, replay_tool],
+        )
+        notes = "\n".join(prepared.context.get("operating_notes") or ())
+        self.assertIn("replay_previous_steps(up_to_step=k)", notes)
+        self.assertIn("latest clean boundary preserving those achieved subgoals", notes)
+        self.assertIn("rewinding past already-recovered early events", notes)
+
 
 if __name__ == "__main__":
     unittest.main()
