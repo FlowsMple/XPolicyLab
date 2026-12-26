@@ -246,6 +246,7 @@ class MotionFailures:
     def __init__(self):
         self._stage = None
         self._recent = deque(maxlen=12)
+        self._executed = deque(maxlen=12)
 
     def update_stage(self, status):
         if not isinstance(status, dict):
@@ -259,8 +260,36 @@ class MotionFailures:
         changed = self._stage is not None and self._stage != stage
         if changed:
             self._recent.clear()
+            self._executed.clear()
         self._stage = stage
         return changed
+
+    def record_execution(self, actions, report, ticks, candidates):
+        """Notice repeated real motions at unchanged measured reward, not preview requests."""
+        status = _mapping(report.get("reward_progress"))
+        if ticks <= 0 or not actions or not status:
+            return
+        if any(action.get("kind") == "navigate" for action in actions):
+            self._executed.clear()
+            return
+        if not any(key in status for key in ("current_stage", "current_stage_passed",
+                                              "completed_check_stages", "completed_final_checks", "score")):
+            return
+        action = _primary(actions, report)
+        key, candidate = _key(action, report, action, candidates)
+        target = _label(action, report, key, candidate)
+        if target and action.get("kind"):
+            self._executed.append((action.get("kind"), action.get("arm"), target, ticks))
+
+    def unchanged_progress(self):
+        if not self._executed:
+            return None
+        last = self._executed[-1][:3]
+        costs = [row[3] for row in self._executed if row[:3] == last]
+        if len(costs) < 3:
+            return None
+        return {"kind": last[0], "arm": last[1], "target": last[2],
+                "executions": len(costs), "ticks": sum(costs)}
 
     def observe(self, actions, report, candidates):
         reason = _field(report, "rejected") or _field(report, "interrupted")

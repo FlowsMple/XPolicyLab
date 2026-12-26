@@ -24,7 +24,7 @@ from .runtime.program_tool import (
     program_tool_declaration,
 )
 from .runtime.progress import MotionFailures, PhysicalProgress
-from .runtime.experience import aligned_boundaries, previous_record, stage_budget
+from .runtime.experience import aligned_boundaries, previous_record, replay_seconds_per_tick, stage_budget
 from .runtime.query_context import (
     CurrentTickQueries, PLANNING_TOOLS, READ_QUERY_RESULT, arguments_key,
     planning_evidence, visible_plans, visible_rows,
@@ -269,6 +269,9 @@ class Episode:
         self._prev_video_readers = {}
         self._prev_trajectory = []
         self._branch_steps = {}
+        self._branch_indexed = False
+        self._replay_rate = None
+        self._replay_choice = None
         self._prev_context = None
         self._resume_hooks = None
         self.preview_validator = None
@@ -386,10 +389,18 @@ class Episode:
             can_replay = callable(self._resume_hooks.get("replay_prefix_live"))
             index = self._resume_hooks.get("branch_points")
             if can_replay and callable(index):
+                self._branch_indexed = True
+                self._replay_rate = replay_seconds_per_tick(self._prev_source_dir)
+                remaining = max(0., self.deadline - time.monotonic())
+                if self._replay_rate:
+                    branch_status["estimated_seconds_per_tick"] = round(self._replay_rate, 6)
+                    branch_status["replay_budget_seconds"] = round(remaining / 2, 2)
                 try:
                     points = {(row["before_tick"], row["after_tick"]): row
                               for row in index(self._prev_source_dir)
                               if row["after_tick"] < self.job["max_ticks"]
+                              and row.get("robot_states_available") is not False
+                              and (not self._replay_rate or row["after_tick"] * self._replay_rate <= remaining / 2)
                               and (self._max_replay_tick is None or row["after_tick"] <= self._max_replay_tick)}
                     self._branch_steps = {
                         i: points[key] for i, action in enumerate(trajectory, 1)
@@ -483,10 +494,20 @@ class Episode:
             raise RejectedAction("replay_prefix_live_unavailable")
         stop_tick = int(self._prev_trajectory[up_to_step - 1]["after_tick"])
         if ((self._max_replay_tick is not None and stop_tick > self._max_replay_tick)
-                or (self._branch_steps and up_to_step not in self._branch_steps)):
+                or (self._branch_indexed and up_to_step not in self._branch_steps)):
             raise RejectedAction("unverified_branch_point", up_to_step=up_to_step)
         if stop_tick >= self.job["max_ticks"]:
             raise RejectedAction("insufficient_prefix_budget", prefix_ticks=stop_tick)
+        # Preserve at least half of the remaining decision window for new work.
+        # Recheck at dispatch because video queries and model calls consume time.
+        remaining = max(0., self.deadline - time.monotonic())
+        estimate = self._replay_rate * stop_tick if self._replay_rate else None
+        if estimate and estimate > remaining / 2:
+            raise RejectedAction("insufficient_prefix_time", estimated_seconds=round(estimate, 2),
+                                 remaining_seconds=round(remaining, 2))
+        self._replay_choice = {"selected_step": up_to_step, "selected_tick": stop_tick,
+                               "recommended_step": (self._prev_context or {}).get("recommended_step"),
+                               "estimated_seconds": estimate, "remaining_seconds": remaining}
         try:
             res = replay_fn(self.env, self._prev_source_dir, stop_tick, self.deadline, self.output)
         except Exception as error:
@@ -794,6 +815,7 @@ class Episode:
             if self.motion_failures.update_stage(report.get("reward_progress")):
                 self._arm_fail_streak.clear()
             self.motion_failures.observe(actions, report, self.visible_candidates)
+            self.motion_failures.record_execution(actions, report, after - before, self.visible_candidates)
         if before < after and actions and not has_issue and isinstance(report, dict):
             self._replay_boundaries.append({
                 "before_tick": before, "after_tick": after,
@@ -1813,6 +1835,9 @@ class Episode:
             ]
             if repeated_empty:
                 context["repeated_empty_proposals"] = repeated_empty[:4]
+            unchanged = self.motion_failures.unchanged_progress()
+            if unchanged:
+                context["repeated_motion_without_reward_change"] = unchanged
             repeated = self.motion_failures.warning()
             if repeated:
                 context["repeated_motion_failure"] = repeated
@@ -2059,6 +2084,8 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
         final_reward_status = None
     if final_reward_status is None and isinstance(episode.last_reward_status, dict):
         final_reward_status = episode.last_reward_status
+    if episode._replay_choice is not None:
+        outcome["replay_choice"] = episode._replay_choice
     if episode.gripper_audit is not None:
         outcome["gripper_cycle_observations"] = episode.gripper_audit.report()
     if final_reward_status is not None:

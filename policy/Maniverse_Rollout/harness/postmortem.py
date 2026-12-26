@@ -9,7 +9,7 @@ import time
 from jsonschema import Draft202012Validator
 
 from .artifacts import write_json
-from .runtime.experience import previous_record
+from .runtime.experience import previous_record, retry_record
 from .contracts import Image, RejectedAction, RetryablePolicyError, RolloutLimit, Tool, ToolResult
 from .runtime.skills import load_skills, skill_catalog, skill_for_prompt, skill_tool
 from .runtime.skill_updates import LESSON_FIELDS, apply_skill_update, recorded_failures, update_skill_tool
@@ -463,8 +463,8 @@ def run_campaign(
                 prior = {}
                 if next_plan and next_plan["decision"] == "retry":
                     recorded = output / next_plan["source"]
-                    if (recorded / "recording" / "manifest.json").is_file():
-                        prior["previous_attempt"] = {"source_dir": str(recorded.resolve())}
+                    if source := retry_record(recorded):
+                        prior["previous_attempt"] = source
                 write_json(path / "attempt_agent.json", {**prior, "agent": agent, "next_attempt": next_plan,
                                                          "previous_lessons": previous[-3:],
                                                          "previous_episode_memory": continued_memory})

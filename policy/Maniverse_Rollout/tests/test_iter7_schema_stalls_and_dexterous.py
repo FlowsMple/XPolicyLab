@@ -1315,7 +1315,9 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         )
         notes = "\n".join(prepared.context.get("operating_notes") or ())
         self.assertIn("replay_previous_steps(up_to_step=k)", notes)
-        self.assertIn("latest clean boundary preserving those achieved subgoals", notes)
+        self.assertIn("earliest clean boundary preserving the best confirmed progress", notes)
+        self.assertIn("estimated_seconds_per_tick", notes)
+        self.assertNotIn("prefer replaying up to the latest", notes)
         self.assertIn("rewinding past already-recovered early events", notes)
 
 

@@ -685,6 +685,12 @@ def operating_notes(context, tools):
                 f"object via closed-jaw lateral push, close/clamp articulated joints to a hard limit before whole-object "
                 f"grasp, swap arms/standoff, or screen a targeted pose via {targeted})."
             )
+    if context.get("repeated_motion_without_reward_change"):
+        notes.append(
+            "Several executed motions on this target left measured reward unchanged. Check the remaining "
+            "condition and actual object displacement. If the physical effect also stalled, change the "
+            "contact, approach or support before spending more ticks. Preserve verified progress."
+        )
     if context.get("repeated_motion_failure"):
         notes.append(
             "Check repeated_motion_failure for the recurring obstacle and motion. "
@@ -747,11 +753,10 @@ def prepare_decision_inputs(
                     "At native_tick == 0 you may replay a sampled boundary with replay_previous_steps(up_to_step=k). "
                     "Choose from previous_attempt.replayable_steps if present. The optional recommended_step "
                     "preserves recorded progress and still needs live verification. Check the video and measurements "
-                    "first. A completed command can still have an unintended effect. Replay consumes ticks; "
-                    "however, when remaining_ticks is generous and the previous attempt ended on wall_clock_budget "
-                    "after cleanly completing late subgoals (even after an earlier recovered slip or interruption), "
-                    "prefer replaying up to the latest clean boundary preserving those achieved subgoals rather "
-                    "than rewinding past already-recovered early events and redoing solved work."
+                    "first. Choose the earliest clean boundary preserving the best confirmed progress. "
+                    "Use estimated_seconds_per_tick and the remaining decision time to check the cost. "
+                    "Avoid rewinding past already-recovered early events. Skip replay when it restores "
+                    "no useful progress or repeats the same failure."
                 )
             notes.append(" ".join(prev_hints))
         if notes:

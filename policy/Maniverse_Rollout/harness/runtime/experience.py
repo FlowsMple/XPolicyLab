@@ -1,5 +1,6 @@
 """Keep recorded outcomes separate from suggestions for the next attempt."""
 import json
+import math
 from collections import deque
 from pathlib import Path
 
@@ -107,6 +108,59 @@ def previous_record(source):
                               "command": commands, "receipt": receipt})
     return {"source_dir": str(source.resolve()), "trajectory": steps,
             "measured": list(measured), "rejections": list(rejected)}
+
+
+def replay_seconds_per_tick(source):
+    """Estimate physical work from a previous measured prefix or local motion."""
+    try:
+        run = json.loads((source / "run.json").read_text())
+        path = source / "prefix_verification.json"
+        proof = json.loads(path.read_text()) if path.is_file() else {}
+        reused = proof.get("applied_ticks", 0)
+        seconds = proof.get("replay_seconds")
+        if type(reused) is int and reused > 0 and type(seconds) in (int, float) and 0 < seconds < math.inf:
+            return seconds / reused
+        ticks = run.get("environment_ticks", 0) - reused
+        seconds = (run.get("timing_seconds") or {}).get("physics_within_action")
+        if type(ticks) is int and ticks > 0 and type(seconds) in (int, float) and 0 < seconds < math.inf:
+            return seconds / ticks
+    except (OSError, TypeError, ValueError, AttributeError, OverflowError):
+        pass
+    return None
+
+
+def retry_record(attempt):
+    """Select an intact recording for inline retry, excluding the first bad sample."""
+    source = attempt
+    hint = {}
+    try:
+        run = json.loads((attempt / "run.json").read_text())
+        proof_file = attempt / "prefix_verification.json"
+        proof = json.loads(proof_file.read_text()) if proof_file.is_file() else {}
+        if proof.get("status") == "failed" or run.get("reason") == "prefix_verification_failed":
+            previous = json.loads((attempt / "attempt_agent.json").read_text())["previous_attempt"]
+            if not previous.get("source_dir") or previous["source_dir"] != proof.get("source"):
+                return None
+            source = Path(previous["source_dir"]).resolve()
+            mismatch = proof.get("first_mismatch_tick")
+            if type(mismatch) is int:
+                limit = mismatch - 1
+            elif "timeout" in str(proof.get("reason", "")).lower() or "wall_clock_budget" in str(proof.get("reason", "")):
+                limit = proof.get("applied_ticks")
+            else:
+                return None
+            limit = min(limit, previous.get("max_replay_tick", limit))
+            if type(limit) is not int or limit <= 0:
+                return None
+            hint["max_replay_tick"] = limit
+            run = json.loads((source / "run.json").read_text())
+        if ((run.get("recording") or {}).get("complete") is not True
+                or run.get("reason") == "prefix_verification_failed"
+                or not (source / "recording/manifest.json").is_file()):
+            return None
+        return {"source_dir": str(source.resolve()), **hint}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
 
 
 def aligned_boundaries(output, boundaries):
