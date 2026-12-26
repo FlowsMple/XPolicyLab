@@ -993,6 +993,88 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
             )
             self.assertIsNone(ep._single_arm_lock_warning(state))
 
+    def test_round14_nested_rejection_extraction_and_articulated_nav_operating_notes(self):
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick", "place", "articulate", "navigate"]}}})
+        # 1. Nested rejected_candidates inside all_trajectory_candidates_rejected must trigger specific notes
+        ctx_nested = {
+            "native_tick": 120,
+            "rejected_moves_at_current_tick": [
+                {
+                    "rejected": "all_trajectory_candidates_rejected",
+                    "selected_candidate_id": None,
+                    "rejected_candidates": [
+                        {"id": "c1", "rejected": "articulated_carry_requires_loaded_jaws_on_all_bodies"},
+                        {"id": "c2", "rejected": "carried_object_path_obstructed"},
+                    ],
+                },
+            ],
+        }
+        notes_nested = "\n".join(operating_notes(ctx_nested, [move_tool]))
+        self.assertIn("Multi-body articulated carry guard", notes_nested)
+        self.assertIn("carried_object_path_obstructed", notes_nested)
+        self.assertIn("confirm_collision=true", notes_nested)
+
+        # 2. Successful candidate selection should NOT fire false-positive error notes for bypassed rejected_candidates
+        ctx_success = {
+            "native_tick": 120,
+            "recent_decisions": [{
+                "tool": "submit_trajectory",
+                "before_tick": 100,
+                "after_tick": 120,
+                "result": {
+                    "selected_candidate_id": "c2",
+                    "rejected_candidates": [{"id": "c1", "rejected": "articulated_carry_requires_loaded_jaws_on_all_bodies"}],
+                    "groups": [{"arrived": True}],
+                },
+            }],
+        }
+        notes_success = "\n".join(operating_notes(ctx_success, [move_tool]))
+        self.assertNotIn("Multi-body articulated carry guard", notes_success)
+
+        # 3. Group-level interruptions (moving link contact / joint progress mismatch / nav collision) & search examples
+        ctx_groups = {
+            "native_tick": 200,
+            "recent_decisions": [{
+                "tool": "submit_trajectory",
+                "before_tick": 150,
+                "after_tick": 200,
+                "result": {
+                    "groups": [
+                        {"interrupted": "hand_contact_on_moving_link_required"},
+                        {"interrupted": "joint_progress_mismatch"},
+                        {"rejected": "direct_path_obstacle_collision"},
+                    ],
+                },
+            }],
+        }
+        notes_groups = "\n".join(operating_notes(ctx_groups, [move_tool]))
+        self.assertIn("measured loaded contact on the joint's moving link", notes_groups)
+        self.assertIn("joint_progress_mismatch", notes_groups)
+        self.assertIn("plan_navigation(direct=false)", notes_groups)
+
+        # 4. joints_outside_assembly_tolerance inside propose_edge_grasp search.examples triggers carry guard note
+        #    and CurrentTickQueries.planning_receipt preserves it when candidates is empty
+        from Maniverse_Rollout.harness.runtime.query_context import CurrentTickQueries
+        qc = CurrentTickQueries()
+        receipt = qc.planning_receipt(
+            "r1",
+            {
+                "native_tick": 0,
+                "candidates": [],
+                "search": {"examples": [{"stage": "geometry", "reason": "joints_outside_assembly_tolerance"}]},
+            },
+            "{}",
+            {},
+            0,
+        )
+        self.assertIn("search", receipt)
+        ctx_search = {
+            "native_tick": 0,
+            "planning_queries_at_current_tick": [{"tool": "propose_edge_grasp", **receipt}],
+        }
+        notes_search = "\n".join(operating_notes(ctx_search, [move_tool, Tool("propose_edge_grasp", "Edge", {"type": "object"})]))
+        self.assertIn("Multi-body articulated carry guard", notes_search)
+
 
 if __name__ == "__main__":
     unittest.main()

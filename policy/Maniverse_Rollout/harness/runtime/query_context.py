@@ -147,7 +147,9 @@ class CurrentTickQueries:
                                "support_label", "placement_id", "placement_pose", "approach_offset_m",
                                "grasp_candidate", "estimated_motion_ticks", "execution_mode",
                                "ready_submit_trajectory", "ready_submit_trajectory_candidates",
-                               "best_partial_progress", "time_budget_exhausted")):
+                               "best_partial_progress", "time_budget_exhausted",
+                               "joints_outside_assembly_tolerance")
+                    or (key == "search" and not result.get("candidates"))):
                 summary[key] = value
         fields = ("candidate_id", "grasp_key", "placement_id", "id", "input_index", "feasible", "actions",
                   "motion_ticks", "estimated_motion_ticks", "arm", "label", "holding_arm", "annotation_index", "flipped",

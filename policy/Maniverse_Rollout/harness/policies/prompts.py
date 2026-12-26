@@ -347,20 +347,49 @@ def operating_notes(context, tools):
             "the most exposed outer neighbor first to open clearance."
         )
     rejected = [last_group.get("reason")]
-    for result in [*rejected_moves, *(result for _, result in receipts)]:
-        rejected.append(result.get("rejected"))
-        rejection = result.get("rejection")
+
+    def _collect_reasons(payload, *, from_failure_container=False):
+        if not isinstance(payload, dict):
+            return
+        for key in ("rejected", "interrupted"):
+            val = payload.get(key)
+            if isinstance(val, str) and val:
+                rejected.append(val)
+        if from_failure_container or payload.get("feasible") is False or payload.get("arrived") is False:
+            val = payload.get("reason")
+            if isinstance(val, str) and val:
+                rejected.append(val)
+        if payload.get("joints_outside_assembly_tolerance"):
+            rejected.append("joints_outside_assembly_tolerance")
+        search = payload.get("search")
+        if isinstance(search, dict):
+            for ex in search.get("examples") or ():
+                if isinstance(ex, dict) and isinstance(ex.get("reason"), str) and ex["reason"]:
+                    rejected.append(ex["reason"])
+        rejection = payload.get("rejection")
         if isinstance(rejection, dict):
-            rejected.append(rejection.get("rejected"))
+            _collect_reasons(rejection, from_failure_container=True)
+        if (payload.get("rejected") == "all_trajectory_candidates_rejected"
+                or payload.get("selected_candidate_id") is None):
+            for cand in payload.get("rejected_candidates") or ():
+                if isinstance(cand, dict):
+                    _collect_reasons(cand, from_failure_container=True)
+        for grp in payload.get("groups") or ():
+            if isinstance(grp, dict) and (grp.get("rejected") or grp.get("interrupted")):
+                _collect_reasons(grp, from_failure_container=True)
+
+    for result in [*rejected_moves, *(result for _, result in receipts)]:
+        _collect_reasons(result)
     recent = context.get("recent_decisions")
     if isinstance(recent, list) and recent:
         last_row = recent[-1]
         if isinstance(last_row, dict) and (tick is None or last_row.get("after_tick") == tick):
             res = last_row.get("result")
             if isinstance(res, dict):
+                _collect_reasons(res)
                 pf = res.get("pending_preflight")
-                if isinstance(pf, dict) and isinstance(pf.get("rejection"), dict):
-                    rejected.append(pf["rejection"].get("rejected"))
+                if isinstance(pf, dict):
+                    _collect_reasons(pf, from_failure_container=True)
     if "joint_target_outside_range_or_joint_unknown" in rejected:
         notes.append(
             "A queried joint_target fell outside the joint's exact declared [lower, upper] bounds or the joint "
@@ -378,10 +407,12 @@ def operating_notes(context, tools):
         )
     if "placement_terminal_hand_collision" in rejected:
         notes.append(
-            "placement_terminal_hand_collision: the holding hand/gripper collides with recess or container walls at "
-            "full seating depth. Try lateral_adjust_m/rotated yaw, regrasp higher above the object base so fingers "
-            "clear the rim, or for a drop-safe rigid item over an open recess/opening, position cleanly centered a "
-            "few cm above the opening with pose(carry_label=...) and release."
+            "placement_terminal_hand_collision: the holding hand/gripper collides with a recess wall, support, or "
+            "the held object's own hollow inner wall when opening at full seating depth. Try lateral_adjust_m/"
+            "rotated yaw or regrasp an outer solid surface higher above the base; or if closed_clear is true and "
+            "the item is drop-safe, position 1–2 cm above the support/opening via pose(carry_label=...) (using "
+            "confirm_collision=true only if intentional support contact is reported) and release directly with "
+            "gripper/hand open before lifting straight up."
         )
     if "object_moved_during_pregrasp" in rejected:
         notes.append(
@@ -416,14 +447,49 @@ def operating_notes(context, tools):
         notes.append(
             "support_motion_requires_rigid_target: propose_support_motion only supports rigid objects. To slide or "
             "overhang a flat articulated object on a tabletop, close an empty gripper (opening=0) and push laterally "
-            "against its vertical side face via a screened pose(contact_label=...) move, or keep any open hinged "
-            "handle/lever unlatched to tilt/lift it with one arm and clamp its exposed thickness with the other."
+            "against its vertical side face via a screened pose(contact_label=...) move until an edge overhangs the "
+            "support (do not grasp a single protruding link alone, since articulated carry requires all bodies loaded)."
+        )
+    if ("articulated_carry_requires_loaded_jaws_on_all_bodies" in rejected
+            or "articulated_carry_joint_not_at_limit" in rejected
+            or "joints_outside_assembly_tolerance" in rejected):
+        notes.append(
+            "Multi-body articulated carry guard: lifting/carrying an articulated assembly via carry_label requires "
+            "(1) every joint at/near a declared hard limit (lower or upper) AND (2) opposing jaws loading ALL bodies "
+            "simultaneously (omitting body in propose_edge_grasp). Gripping only one protruding link/lever cannot "
+            "satisfy carry_label (and moving without carry_label fails measured_payload_requires_carry_label). First "
+            "bring each joint to a hard limit (articulate, contact_mode='clamp', or single-side closed-jaw push if "
+            "delta exceeds clamp sweep); if the closed assembly lies flat wider than jaw span with zero overhang, "
+            "slide it laterally past a support edge via an empty closed-jaw push (opening=0, contact_label) so "
+            "opposing jaws can span all bodies."
         )
     if "carried_object_path_obstructed" in rejected:
         notes.append(
             "carried_object_path_obstructed: the held object's swept volume collides along the planned path. "
-            "Lift higher into open workspace clear of nearby surfaces and robot torso/crossbar (or add via_poses "
-            "around the obstacle) before rotating or translating."
+            "For mid-air transport, lift higher into open workspace clear of nearby surfaces and robot torso/crossbar "
+            "(or add via_poses / switch arms) before rotating or translating; if the reported obstacle is the intended "
+            "support surface during final set-down, stop 1–2 cm above and release or resubmit that identical group "
+            "with confirm_collision=true when advised by the diagnostic."
+        )
+    if ("hand_contact_on_moving_link_required" in rejected
+            or "two_loaded_fingertips_on_moving_link_required" in rejected):
+        notes.append(
+            "articulate requires measured loaded contact on the joint's moving link first. Establish contact on the "
+            "moving link's lip/tab via touch or pick(test_lift=False) and verify active_contacts_summary shows the "
+            "moving link (or use a screened direct pose(contact_label=...) push along the opening tangent) before "
+            "calling articulate."
+        )
+    if "joint_progress_mismatch" in rejected:
+        notes.append(
+            "joint_progress_mismatch: wrist motion did not advance the joint (contact slipped off the moving link or "
+            "slid an unfixed base). Verify rotation sign from axis_env, switch from top-edge friction to a positive "
+            "under-lip/side catch face, and brace an unfixed base with the opposite arm."
+        )
+    if "direct_path_obstacle_collision" in rejected or "navigation_unexpected_contact" in rejected:
+        notes.append(
+            "Base direct-path collision or unexpected contact: stop repeating direct=true straight-line strafes or "
+            "in-place turns next to obstacles. Switch to plan_navigation(direct=false) (NavMesh) or propose_base_pose "
+            "for a clear docking pose, or back straight away from the reported obstacle along the open side first."
         )
     if "contact_body_is_not_joint_moving_link" in rejected or "unknown_contact_body" in rejected:
         notes.append(
@@ -555,8 +621,8 @@ def operating_notes(context, tools):
             notes.append(
                 f"{row['tool']}{target_desc} returned empty or timed out {row.get('empty_or_timeout_calls', 2)} times. "
                 f"Stop repeating broad {row['tool']} queries at this pose; pivot strategy (slide/overhang a flat "
-                f"object via closed-jaw lateral push, use an open hinged handle/lever, swap arms/standoff, or screen "
-                f"a targeted pose via {targeted})."
+                f"object via closed-jaw lateral push, close/clamp articulated joints to a hard limit before whole-object "
+                f"grasp, swap arms/standoff, or screen a targeted pose via {targeted})."
             )
     arm_lock = context.get("single_arm_lock_warning")
     if isinstance(arm_lock, dict) and arm_lock.get("blocked_arm") and arm_lock.get("idle_arms"):
