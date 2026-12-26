@@ -1491,23 +1491,33 @@ class Episode:
                         message = f"Invalid kind={kind!r}: {sub.message[:400]}"
             return message, details
 
-        if invalid.validator == "additionalProperties" and isinstance(invalid.instance, dict) and isinstance(invalid.schema, dict):
-            props = invalid.schema.get("properties")
-            if isinstance(props, dict):
-                allowed = sorted(k for k in props if isinstance(k, str))
-                unexpected = sorted(k for k in invalid.instance if k not in props)
+        if invalid.validator in ("required", "additionalProperties") and isinstance(invalid.instance, dict):
+            node = invalid.schema
+            props = node.get("properties", {})
+            missing = [key for key in node.get("required", ()) if key not in invalid.instance]
+            unexpected = []
+            # A pattern can admit keys that do not appear in properties.
+            if node.get("additionalProperties") is False and not node.get("patternProperties"):
+                unexpected = sorted((key for key in invalid.instance if key not in props), key=str)
+            if missing or unexpected:
+                parts = []
+                recovery = []
+                if missing:
+                    details["missing_fields"] = missing
+                    names = ", ".join(missing)
+                    parts.append(f"Missing required fields: {names}.")
+                    recovery.append(f"Supply {names}.")
                 if unexpected:
                     details["unexpected_fields"] = unexpected
-                if allowed:
-                    details["allowed_fields"] = allowed
-                    message = (
-                        f"Unexpected field(s) {', '.join(repr(k) for k in unexpected)} not allowed here. "
-                        f"Allowed: {', '.join(allowed)}."
-                    )
-                    details["recovery"] = (
-                        f"Remove {', '.join(repr(k) for k in unexpected)} and use only the allowed parameters for this tool."
-                    )
-                return message, details
+                    names = ", ".join(map(repr, unexpected))
+                    parts.append(f"Unexpected field(s) {names} not allowed here.")
+                    recovery.append(f"Remove {names} and use only the allowed parameters for this tool.")
+                    if props:
+                        allowed = sorted(props)
+                        details["allowed_fields"] = allowed
+                        parts.append(f"Allowed: {', '.join(allowed)}.")
+                details["recovery"] = " ".join(recovery)
+                return " ".join(parts)[:500], details
 
         if len(path) == 1 and path[0] in schema.get("properties", {}):
             prop = schema["properties"][path[0]]

@@ -946,6 +946,29 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         }, [move_tool]))
         self.assertIn("Omit body", notes)
 
+    def test_schema_reports_all_missing_and_unexpected_fields_at_the_failing_path(self):
+        item = {
+            "type": "object",
+            "properties": {"start": {}, "end": {}},
+            "required": ["start", "end"],
+            "additionalProperties": False,
+        }
+        schema = {"type": "array", "items": item}
+        data = [{"start_x": 1, "end_x": 2}]
+        validator = Draft202012Validator(schema)
+        for err in validator.iter_errors(data):
+            message, details = Episode._explain_schema_error(err, schema)
+            self.assertEqual(details["argument_path"], [0])
+            self.assertEqual(details["missing_fields"], ["start", "end"])
+            self.assertEqual(details["unexpected_fields"], ["end_x", "start_x"])
+            self.assertIn("start, end", message)
+        self.assertFalse(validator.is_valid(data))
+        item["patternProperties"] = {".*_x$": {}}
+        err = next(Draft202012Validator(schema).iter_errors(data))
+        _, details = Episode._explain_schema_error(err, schema)
+        self.assertNotIn("unexpected_fields", details)
+        self.assertEqual(details["missing_fields"], ["start", "end"])
+
     def test_round12_additional_properties_schema_diagnostics(self):
         schema = {
             "type": "object",

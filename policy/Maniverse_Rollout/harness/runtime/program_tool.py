@@ -836,45 +836,22 @@ class ProgramRunner:
                     try:
                         result = self._host_call(tool_name, kwargs)
                     except RejectedAction as exc:
-                        if is_heavy:
-                            heavy_tool_calls += 1
-                            heavy_tool_seconds += max(0.0, time.monotonic() - call_started)
-                        report = exc.report()
-                        tool_calls[tool_name] += 1
-                        total_tool_calls += 1
-                        last_result = report
-                        code = str(report.get("rejected") or "tool_rejected")
-                        if time.monotonic() >= effective_deadline:
-                            status = "timed_out"
-                            error = f"Program exceeded timeout ({effective_timeout:.2f}s)."
-                            finished = True
-                            send_reply({"type": "reply", "id": call_id, "stop": True})
-                            return
-                        send_reply({
-                            "type": "reply",
-                            "id": call_id,
-                            "ok": False,
-                            "code": code,
-                            "report": report,
-                            "message": f"{tool_name} rejected: {code}",
-                        })
-                        return
+                        result = exc.report()
 
                     if is_heavy:
                         heavy_tool_calls += 1
                         heavy_tool_seconds += max(0.0, time.monotonic() - call_started)
-
                     tool_calls[tool_name] += 1
                     total_tool_calls += 1
                     last_result = result
+                    if time.monotonic() >= effective_deadline:
+                        status = "timed_out"
+                        error = f"Program exceeded timeout ({effective_timeout:.2f}s)."
+                        finished = True
+                        send_reply({"type": "reply", "id": call_id, "stop": True})
+                        return
                     if isinstance(result, dict) and "rejected" in result:
                         code = str(result["rejected"] or "tool_rejected")
-                        if time.monotonic() >= effective_deadline:
-                            status = "timed_out"
-                            error = f"Program exceeded timeout ({effective_timeout:.2f}s)."
-                            finished = True
-                            send_reply({"type": "reply", "id": call_id, "stop": True})
-                            return
                         send_reply({
                             "type": "reply",
                             "id": call_id,
@@ -883,12 +860,6 @@ class ProgramRunner:
                             "report": result,
                             "message": f"{tool_name} rejected: {code}",
                         })
-                        return
-                    if time.monotonic() >= effective_deadline:
-                        status = "timed_out"
-                        error = f"Program exceeded timeout ({effective_timeout:.2f}s)."
-                        finished = True
-                        send_reply({"type": "reply", "id": call_id, "stop": True})
                         return
                     send_reply({"type": "reply", "id": call_id, "ok": True, "result": result})
 
