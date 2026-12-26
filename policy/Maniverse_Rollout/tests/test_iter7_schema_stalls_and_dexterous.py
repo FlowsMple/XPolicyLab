@@ -969,6 +969,32 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertNotIn("unexpected_fields", details)
         self.assertEqual(details["missing_fields"], ["start", "end"])
 
+    def test_field_alternatives_explain_missing_or_conflicting_options(self):
+        for keyword, count in (("oneOf", "exactly one"), ("anyOf", "at least one")):
+            options = [{"required": ["single"]}, {"required": ["batch"]}]
+            item = {"properties": {"single": {}, "batch": {}}, keyword: options, "additionalProperties": False}
+            schema = {"type": "array", "items": item}
+            validator = Draft202012Validator(schema)
+            for args in ({}, {"unknown": 0}, {"single": 1, "batch": [2]}):
+                if len(args) == 2 and keyword == "anyOf":
+                    self.assertTrue(validator.is_valid([args]))
+                    continue
+                error = next(validator.iter_errors([args]))
+                message, info = Episode._explain_schema_error(error, schema)
+                self.assertEqual(info["argument_path"], [0])
+                self.assertEqual(info["alternative_fields"], ["single", "batch"])
+                self.assertIn(count, message)
+                self.assertIn("single, batch", info["recovery"])
+                if "unknown" in args:
+                    self.assertEqual(info["unexpected_fields"], ["unknown"])
+            self.assertTrue(validator.is_valid([{"single": 1}]))
+
+    def test_mixed_constraints_are_not_treated_as_field_choices(self):
+        schema = {"oneOf": [{"required": ["x"], "properties": {"x": {"type": "number"}}}, {"required": ["y"]}]}
+        error = next(Draft202012Validator(schema).iter_errors({"x": "wrong type"}))
+        _, info = Episode._explain_schema_error(error, schema)
+        self.assertNotIn("alternative_fields", info)
+
     def test_round12_additional_properties_schema_diagnostics(self):
         schema = {
             "type": "object",

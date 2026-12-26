@@ -221,6 +221,57 @@ def measure_seconds(totals, name):
         totals[name] = totals.get(name, 0.) + (time.perf_counter() - started)
 
 
+def _field_diagnostics(invalid):
+    """Describe field errors without guessing which conditional branch to take."""
+    node = invalid.schema
+    instance = invalid.instance
+    props = node.get("properties", {})
+    choices = []
+    if invalid.validator in ("oneOf", "anyOf"):
+        for branch in invalid.validator_value:
+            if not isinstance(branch, dict) or branch.keys() != {"required"} or len(branch["required"]) != 1:
+                return None
+            choices.append(branch["required"][0])
+        if len(set(choices)) != len(choices):
+            return None
+    elif invalid.validator not in ("required", "additionalProperties"):
+        return None
+
+    missing = [key for key in node.get("required", ()) if key not in instance]
+    unexpected = []
+    # A pattern can admit keys that do not appear in properties.
+    if node.get("additionalProperties") is False and not node.get("patternProperties"):
+        unexpected = sorted((key for key in instance if key not in props), key=str)
+
+    details = {}
+    parts = []
+    recovery = []
+    if choices:
+        details["alternative_fields"] = choices
+        count = "exactly one" if invalid.validator == "oneOf" else "at least one"
+        instruction = f"Supply {count} of these fields ({', '.join(choices)})."
+        parts.append(instruction)
+        recovery.append(instruction)
+    if missing:
+        details["missing_fields"] = missing
+        names = ", ".join(missing)
+        parts.append(f"Missing required fields: {names}.")
+        recovery.append(f"Supply {names}.")
+    if unexpected:
+        details["unexpected_fields"] = unexpected
+        names = ", ".join(map(repr, unexpected))
+        parts.append(f"Unexpected field(s) {names} not allowed here.")
+        recovery.append(f"Remove {names} and use only the allowed parameters for this tool.")
+        if props and not choices:
+            allowed = sorted(props)
+            details["allowed_fields"] = allowed
+            parts.append(f"Allowed: {', '.join(allowed)}.")
+    if not parts:
+        return None
+    details["recovery"] = " ".join(recovery)
+    return " ".join(parts)[:500], details
+
+
 class Episode:
     def __init__(self, environment, policy, job, output, deadline):
         self.env = environment
@@ -1351,6 +1402,12 @@ class Episode:
                             found.extend(_extract_required_keys(item))
             return list(dict.fromkeys(found))
 
+        if isinstance(invalid.instance, dict) and isinstance(invalid.schema, dict):
+            fields = _field_diagnostics(invalid)
+            if fields is not None:
+                message, info = fields
+                return message, {**details, **info}
+
         if invalid.validator in ("oneOf", "anyOf") and isinstance(invalid.instance, dict):
             inst = invalid.instance
             kind = inst.get("kind")
@@ -1490,34 +1547,6 @@ class Episode:
                     else:
                         message = f"Invalid kind={kind!r}: {sub.message[:400]}"
             return message, details
-
-        if invalid.validator in ("required", "additionalProperties") and isinstance(invalid.instance, dict):
-            node = invalid.schema
-            props = node.get("properties", {})
-            missing = [key for key in node.get("required", ()) if key not in invalid.instance]
-            unexpected = []
-            # A pattern can admit keys that do not appear in properties.
-            if node.get("additionalProperties") is False and not node.get("patternProperties"):
-                unexpected = sorted((key for key in invalid.instance if key not in props), key=str)
-            if missing or unexpected:
-                parts = []
-                recovery = []
-                if missing:
-                    details["missing_fields"] = missing
-                    names = ", ".join(missing)
-                    parts.append(f"Missing required fields: {names}.")
-                    recovery.append(f"Supply {names}.")
-                if unexpected:
-                    details["unexpected_fields"] = unexpected
-                    names = ", ".join(map(repr, unexpected))
-                    parts.append(f"Unexpected field(s) {names} not allowed here.")
-                    recovery.append(f"Remove {names} and use only the allowed parameters for this tool.")
-                    if props:
-                        allowed = sorted(props)
-                        details["allowed_fields"] = allowed
-                        parts.append(f"Allowed: {', '.join(allowed)}.")
-                details["recovery"] = " ".join(recovery)
-                return " ".join(parts)[:500], details
 
         if len(path) == 1 and path[0] in schema.get("properties", {}):
             prop = schema["properties"][path[0]]
