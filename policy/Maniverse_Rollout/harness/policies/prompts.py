@@ -685,6 +685,12 @@ def operating_notes(context, tools):
                 f"object via closed-jaw lateral push, close/clamp articulated joints to a hard limit before whole-object "
                 f"grasp, swap arms/standoff, or screen a targeted pose via {targeted})."
             )
+    if context.get("repeated_motion_failure"):
+        notes.append(
+            "Check repeated_motion_failure for the recurring obstacle and motion. "
+            "Try a different approach direction, contact method, free arm or feasible base pose. "
+            "Measure clearance and task progress before repeating that motion."
+        )
     arm_lock = context.get("single_arm_lock_warning")
     if isinstance(arm_lock, dict) and arm_lock.get("blocked_arm") and arm_lock.get("idle_arms"):
         b_arm = arm_lock["blocked_arm"]
@@ -739,7 +745,8 @@ def prepare_decision_inputs(
             if any(getattr(t, "name", None) == "replay_previous_steps" for t in tools):
                 prev_hints.append(
                     "At native_tick == 0 you may replay a sampled boundary with replay_previous_steps(up_to_step=k). "
-                    "Choose from previous_attempt.replayable_steps if present. Check the video and measurements "
+                    "Choose from previous_attempt.replayable_steps if present. The optional recommended_step "
+                    "preserves recorded progress and still needs live verification. Check the video and measurements "
                     "first. A completed command can still have an unintended effect. Replay consumes ticks; "
                     "however, when remaining_ticks is generous and the previous attempt ended on wall_clock_budget "
                     "after cleanly completing late subgoals (even after an earlier recovered slip or interruption), "

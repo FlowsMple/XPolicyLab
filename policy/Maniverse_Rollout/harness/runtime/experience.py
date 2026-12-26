@@ -1,15 +1,62 @@
 """Keep recorded outcomes separate from suggestions for the next attempt."""
 import json
 from collections import deque
+from pathlib import Path
+
+
+def verified_parent(source, run):
+    """Return the source and cutoff of a CLI resume or an independently verified live prefix."""
+    if run.get("resume"):
+        resume = run["resume"]
+        return resume.get("source"), resume.get("prefix_ticks", 0)
+    path = source / "prefix_verification.json"
+    if not path.is_file() or run.get("reason") == "prefix_verification_failed":
+        return None, 0
+    proof = json.loads(path.read_text())
+    tick = proof.get("target_tick")
+    objects = proof.get("object_state_verification") or {}
+    if (proof.get("status") != "finished" or proof.get("all_commands_matched") is not True
+            or type(tick) is not int or tick <= 0 or proof.get("applied_ticks") != tick
+            or tick > run.get("environment_ticks", tick)
+            or proof.get("same_sampled_robot_states") is not True
+            or objects.get("status") != "compared" or objects.get("same_sampled_object_states") is not True):
+        return None, 0
+    parent = proof.get("source")
+    if not isinstance(parent, str) or not parent:
+        return None, 0
+    return parent, tick
+
+
+def history_segments(source, end_tick=None):
+    """Oldest first. Half-open action starts prevent counting the replay command twice."""
+    segments = []
+    seen = set()
+    while source is not None:
+        source = Path(source).resolve()
+        if source in seen:
+            raise ValueError("Cyclic replay history")
+        seen.add(source)
+        path = source / "run.json"
+        run = json.loads(path.read_text()) if path.is_file() else {}
+        parent, prefix = verified_parent(source, run)
+        if end_tick is None or prefix < end_tick:
+            segments.append((source, prefix, end_tick))
+        if not parent or prefix <= 0:
+            break
+        source = Path(parent)
+        end_tick = prefix if end_tick is None else min(end_tick, prefix)
+    return reversed(segments)
 
 
 def previous_record(source):
     """Index physical action boundaries once, excluding duplicate submit receipts."""
-    path = source / "decisions.jsonl"
     steps = []
     measured = deque(maxlen=8)
     rejected = deque(maxlen=8)
-    if path.is_file():
+    for owner, prefix, cutoff in history_segments(source):
+        path = owner / "decisions.jsonl"
+        if not path.is_file() and owner == source.resolve():
+            continue
         with path.open() as stream:
             for line in stream:
                 if not line.endswith("\n"):
@@ -20,6 +67,8 @@ def previous_record(source):
                 result = row["result"]
                 before, after = row.get("before_tick"), row.get("after_tick")
                 if type(before) is not int or type(after) is not int or not 0 <= before <= after:
+                    continue
+                if before < prefix or (cutoff is not None and (before >= cutoff or after > cutoff)):
                     continue
                 if row.get("event") == "group_result":
                     commands = row["actions"]
@@ -48,7 +97,7 @@ def previous_record(source):
                 if after <= before:
                     continue
                 receipt = {k: result[k] for k in ("arrived", "interrupted", "effect", "settled_hold_ticks_skipped",
-                           "confirmed_collision_pairs", "confirmed_collision_obstacles") if k in result}
+                           "confirmed_collision_pairs", "confirmed_collision_obstacles", "reward_progress") if k in result}
                 error = result.get("position_error_m")
                 if isinstance(error, (int, float)):
                     receipt["position_error_mm"] = round(error * 1000, 2)
@@ -58,6 +107,18 @@ def previous_record(source):
                               "command": commands, "receipt": receipt})
     return {"source_dir": str(source.resolve()), "trajectory": steps,
             "measured": list(measured), "rejections": list(rejected)}
+
+
+def aligned_boundaries(output, boundaries):
+    """Index only sampled action boundaries. The native host still verifies the controls."""
+    path = output / "recording" / "alignment.json"
+    if not path.is_file():
+        return None
+    try:
+        ticks = set(json.loads(path.read_text())["state_native_ticks"])
+    except (KeyError, TypeError, ValueError, OSError):
+        return []
+    return [row for row in boundaries if row["before_tick"] in ticks and row["after_tick"] in ticks]
 
 
 def stage_budget(context, ticks, decisions, timing, last_kind):

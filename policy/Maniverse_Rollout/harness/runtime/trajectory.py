@@ -4,6 +4,7 @@ import math
 from jsonschema import Draft202012Validator
 
 from ..contracts import RejectedAction, Tool
+from .progress import measured_grasp_contact
 
 
 CHECKPOINT = Tool("checkpoint_decision", "Review the intermediate observation and the pending group.", {
@@ -128,11 +129,9 @@ def _receipt_two_jaw_state(report):
         return None
     if report.get("released") is True or report.get("detached") is True:
         return False
-    if "is_grasp_contact" in report:
-        if report["is_grasp_contact"] is True:
-            return True
-        if report["is_grasp_contact"] is False:
-            return False
+    contact = measured_grasp_contact(report)
+    if contact is not None:
+        return contact
     for key in ("loaded_fingers", "contact_fingers", "remaining_finger_contacts"):
         if key in report:
             names = _distinct_names(report[key])

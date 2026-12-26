@@ -523,6 +523,9 @@ class RecoveryQueue:
                 entry.update(arm=pending["arm"], label=key, reason=pending["reason"])
                 if pending.get("goal_requires_refresh"):
                     entry["goal_requires_refresh"] = True
-            if not retired:
+            # Retire the expensive probe independently of evidence valid at this tick.
+            actionable = (kind == "grasp" and result.get("status") == "insufficient_alternatives"
+                          and (result.get("options") or result.get("pickup_only_options")))
+            if not retired or actionable:
                 self.current[kind, key] = entry
             yield entry

@@ -54,7 +54,7 @@ class CurrentTickQueries:
     def planning_result(self, name, key, args=None):
         if name not in _CACHEABLE_PLANNING_TOOLS:
             return None
-        if name == "plan_navigation" and isinstance(args, dict) and args.get("rebake_navmesh"):
+        if name in ("plan_navigation", "propose_base_pose") and args and args.get("rebake_navmesh"):
             return None
         cached = self.planning_cache.get((name, key))
         return deepcopy(cached) if cached is not None else None
@@ -62,7 +62,10 @@ class CurrentTickQueries:
     def remember_planning(self, name, key, result, args=None):
         if name not in _CACHEABLE_PLANNING_TOOLS or not isinstance(result, dict):
             return
-        if name == "plan_navigation" and isinstance(args, dict) and args.get("rebake_navmesh"):
+        if name in ("plan_navigation", "propose_base_pose") and args and args.get("rebake_navmesh"):
+            for cache_key in list(self.planning_cache):
+                if cache_key[0] in ("plan_navigation", "propose_base_pose"):
+                    del self.planning_cache[cache_key]
             return
         if "rejected" in result or "error" in result:
             return

@@ -23,8 +23,8 @@ from .runtime.program_tool import (
     PROGRAM_TOOL, ProgramRunner, allowed_program_tools, normalize_program_tool_config,
     program_tool_declaration,
 )
-from .runtime.progress import PhysicalProgress
-from .runtime.experience import previous_record, stage_budget
+from .runtime.progress import MotionFailures, PhysicalProgress
+from .runtime.experience import aligned_boundaries, previous_record, stage_budget
 from .runtime.query_context import (
     CurrentTickQueries, PLANNING_TOOLS, READ_QUERY_RESULT, arguments_key,
     planning_evidence, visible_plans, visible_rows,
@@ -286,6 +286,9 @@ class Episode:
         self._empty_proposal_streak = {}
         self._arm_exec_counts = {}
         self._arm_fail_streak = {}
+        self.motion_failures = MotionFailures()
+        self._replay_boundaries = []
+        self._max_replay_tick = None
         self._premature_blocked_rejections = 0
         self._saw_missing_collision_geometry = False
         self._last_obs_env_failed = False
@@ -307,6 +310,7 @@ class Episode:
         prev = attempt_agent.get("previous_attempt")
         if not isinstance(prev, dict):
             return []
+        self._max_replay_tick = prev.get("max_replay_tick")
         raw_src = prev.get("source_dir")
         source_dir = Path(raw_src).expanduser().resolve() if isinstance(raw_src, str) and raw_src.strip() else None
         self._prev_source_dir = source_dir if (source_dir is not None and source_dir.is_dir()) else None
@@ -318,8 +322,8 @@ class Episode:
                 # A malformed optional history must not prevent a fresh start.
                 evidence = {}
         raw_traj = prev.get("trajectory")
-        if not raw_traj:
-            raw_traj = evidence.get("trajectory")
+        if evidence.get("trajectory") and (not raw_traj or (self._prev_source_dir / "prefix_verification.json").is_file()):
+            raw_traj = evidence["trajectory"]
         trajectory = []
         if isinstance(raw_traj, list):
             for item in raw_traj:
@@ -385,12 +389,19 @@ class Episode:
                 try:
                     points = {(row["before_tick"], row["after_tick"]): row
                               for row in index(self._prev_source_dir)
-                              if row["after_tick"] < self.job["max_ticks"]}
+                              if row["after_tick"] < self.job["max_ticks"]
+                              and (self._max_replay_tick is None or row["after_tick"] <= self._max_replay_tick)}
                     self._branch_steps = {
                         i: points[key] for i, action in enumerate(trajectory, 1)
                         if (key := (action.get("before_tick"), action["after_tick"])) in points
                     }
                     branch_status["replayable_steps"] = list(self._branch_steps)
+                    if self._max_replay_tick is not None:
+                        branch_status["max_replay_tick"] = self._max_replay_tick
+                    for step, point in self._branch_steps.items():
+                        if point["after_tick"] == prev.get("preferred_tick"):
+                            branch_status["recommended_step"] = step
+                            break
                     if self._branch_steps:
                         branch_status["robot_states_available"] = next(iter(self._branch_steps.values()))["robot_states_available"]
                 except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
@@ -471,7 +482,8 @@ class Episode:
         if not callable(replay_fn):
             raise RejectedAction("replay_prefix_live_unavailable")
         stop_tick = int(self._prev_trajectory[up_to_step - 1]["after_tick"])
-        if self._branch_steps and up_to_step not in self._branch_steps:
+        if ((self._max_replay_tick is not None and stop_tick > self._max_replay_tick)
+                or (self._branch_steps and up_to_step not in self._branch_steps)):
             raise RejectedAction("unverified_branch_point", up_to_step=up_to_step)
         if stop_tick >= self.job["max_ticks"]:
             raise RejectedAction("insufficient_prefix_budget", prefix_ticks=stop_tick)
@@ -491,12 +503,15 @@ class Episode:
         self._empty_proposal_streak.clear()
         self._arm_exec_counts.clear()
         self._arm_fail_streak.clear()
+        self.motion_failures = MotionFailures()
         self._premature_blocked_rejections = 0
         self._reset_tick_planning_spend()
         verification = dict(res.get("prefix_verification") or {})
         if verification.get("status") != "failed":
             try:
                 self.restore_progress(self._prev_source_dir, applied_ticks, resume_hooks=hooks)
+                if self.resumed_placement_queries:
+                    _restore_placement_queries(self.env, self.resumed_placement_queries, self._active_validators)
                 sync_progress = getattr(self.env, "sync_physical_progress", None)
                 if callable(sync_progress):
                     sync_progress(self.progress.context())
@@ -677,7 +692,7 @@ class Episode:
         if not isinstance(summary, dict):
             return []
         for label, row in summary.items():
-            if not isinstance(label, str) or not isinstance(row, dict) or row.get("kind") != "articulated":
+            if not isinstance(label, str) or not isinstance(row, dict) or row.get("kind") not in ("articulation", "articulated"):
                 continue
             pose = row.get("pose")
             if (isinstance(pose, (list, tuple)) and len(pose) >= 3
@@ -775,9 +790,18 @@ class Episode:
         has_issue = isinstance(report, dict) and (
             bool(report.get("rejected")) or bool(report.get("interrupted")) or report.get("arrived") is False
         )
+        if isinstance(report, dict):
+            if self.motion_failures.update_stage(report.get("reward_progress")):
+                self._arm_fail_streak.clear()
+            self.motion_failures.observe(actions, report, self.visible_candidates)
+        if before < after and actions and not has_issue and isinstance(report, dict):
+            self._replay_boundaries.append({
+                "before_tick": before, "after_tick": after,
+                "reward_progress": report.get("reward_progress"),
+            })
         act_arms = sorted({a.get("arm") for a in actions if isinstance(a, dict) and isinstance(a.get("arm"), str)})
         if before < after:
-            if any(isinstance(a, dict) and a.get("kind") == "navigate" for a in actions):
+            if not has_issue and any(isinstance(a, dict) and a.get("kind") == "navigate" for a in actions):
                 self._arm_fail_streak.clear()
             for op_arm in act_arms:
                 self._arm_exec_counts[op_arm] = self._arm_exec_counts.get(op_arm, 0) + 1
@@ -896,6 +920,8 @@ class Episode:
                 obs = self.env.observe()
             if isinstance(obs.state, dict) and isinstance(obs.state.get("reward_status"), dict):
                 self.last_reward_status = obs.state["reward_status"]
+                if self.motion_failures.update_stage(self.last_reward_status):
+                    self._arm_fail_streak.clear()
             return obs
 
     def query(self, name, args):
@@ -1034,6 +1060,15 @@ class Episode:
             return preflight
         return {"feasible": True, "screened": False}
 
+    def _observe_screen_failure(self, actions, screen):
+        if not isinstance(screen, dict) or screen.get("feasible") is not False:
+            return
+        rejection = screen.get("rejection") or screen
+        if isinstance(rejection, dict):
+            arm = self.motion_failures.observe(actions, rejection, self.visible_candidates)
+            if arm:
+                self._arm_fail_streak[arm] = self._arm_fail_streak.get(arm, 0) + 1
+
     def _select_trajectory_candidate(self, plan, submission):
         rejected_candidates = []
         pending = {}
@@ -1080,6 +1115,7 @@ class Episode:
                 if index > 0:
                     self.trajectory_candidate_fallbacks += 1
                 return candidate, rejected_candidates, screen
+            self._observe_screen_failure(first_actions, screen)
             rej_code = (
                 screen.get("rejection", {}).get("rejected")
                 if isinstance(screen.get("rejection"), dict)
@@ -1163,16 +1199,6 @@ class Episode:
                     "rejected": "all_trajectory_candidates_rejected",
                     "rejected_candidates": rejected_candidates,
                 })
-                cand_arms = {
-                    a.get("arm")
-                    for c in plan["candidates"]
-                    for g in (c.get("groups") or ())
-                    for a in (g.get("actions") or ())
-                    if isinstance(a, dict) and isinstance(a.get("arm"), str)
-                }
-                if len(cand_arms) == 1:
-                    sole_arm = next(iter(cand_arms))
-                    self._arm_fail_streak[sole_arm] = self._arm_fail_streak.get(sole_arm, 0) + 1
                 return failure
             groups = selected["groups"]
         else:
@@ -1213,6 +1239,7 @@ class Episode:
                 break
             preflight = self.preflight(next_group["actions"], submission)
             if preflight is not None and preflight["feasible"] is not True:
+                self._observe_screen_failure(next_group["actions"], preflight)
                 report.update(pending_discarded=True, pending_discard_reason="pending_preflight_rejected",
                               pending_preflight=preflight)
                 break
@@ -1694,6 +1721,8 @@ class Episode:
                 if cache is not None:
                     cache.remember_measurement(name, args, key, reply)
                     cache.remember_planning(name, key, reply, args)
+                if name == "preview_motion" and args.get("actions"):
+                    self._observe_screen_failure(args["actions"], reply.data if isinstance(reply, ToolResult) else reply)
         if isinstance(reply, ToolResult):
             self.attachments.extend(reply.images)
             return reply.data
@@ -1784,6 +1813,9 @@ class Episode:
             ]
             if repeated_empty:
                 context["repeated_empty_proposals"] = repeated_empty[:4]
+            repeated = self.motion_failures.warning()
+            if repeated:
+                context["repeated_motion_failure"] = repeated
             arm_lock = self._single_arm_lock_warning(observation.state)
             if arm_lock is not None:
                 context["single_arm_lock_warning"] = arm_lock
@@ -1867,7 +1899,7 @@ class Episode:
                         self._validate_tool_args(name, args, validators)
                     is_cached_heavy = (
                         batch and name in HEAVY_PLANNING_TOOLS and self.query_cache is not None
-                        and self.query_cache.planning_result(name, arguments_key(args)) is not None
+                        and self.query_cache.planning_result(name, arguments_key(args), args) is not None
                     )
                     heavy_exceeded = (
                         batch and name in HEAVY_PLANNING_TOOLS and not is_cached_heavy and batch_heavy_calls >= 1
@@ -2031,6 +2063,10 @@ def _run_episode(environment, policy, job, output, deadline, *, resume=None, res
         outcome["gripper_cycle_observations"] = episode.gripper_audit.report()
     if final_reward_status is not None:
         outcome["reward_status"] = final_reward_status
+    if recording.get("complete") is True:
+        boundaries = aligned_boundaries(output, episode._replay_boundaries)
+        if boundaries is not None:
+            outcome["replay_boundaries"] = boundaries
     feedback, ticks = episode.feedback, episode.ticks
     outcome.update(
         task_success=feedback.success, feedback=asdict(feedback), actions=episode.actions,
