@@ -14,7 +14,7 @@ description: 开放环境中目标超出双臂可达范围、被障碍遮挡或�
 ## 选站位（`propose_base_pose`）
 
 靠近目标物体或工作台前，先调用 `propose_base_pose`（传入 `label` 或 `target_point_env_m`，并携带当前 `native_tick`）。该工具综合底盘与托台物理包络、障碍物投影、NavMesh 可达性、头相机视线遮挡与双臂肩部可达半径筛选停靠候选（宽肩双臂机器人默认采样肩部对齐侧偏 `align_shoulder=true`）：
-- 目标位于桌面深处、边缘或凹槽内时，传入预期抓取腕点 `wrist_point_env_m` 以更准确估算肩距和 `recommended_lift_position_m`。优先停靠在距离目标**最近的桌边**（尤其是需要推至台沿悬挑的宽薄扁平件）；若最近桌边正前方仅被可移动家具（如椅子、矮凳或小推车）阻挡，优先先将其推开或贴地拖离再以 `rebake_navmesh=true` 就近停靠，切忌耗费数千步绕行到目标深入桌内（> 0.45 m）难以探及背面的远边。
+- 目标位于桌面深处、边缘或凹槽内时，传入预期抓取腕点 `wrist_point_env_m` 以更准确估算肩距和 `recommended_lift_position_m`。优先停靠在距离目标**最近的桌边**（尤其是需要推至台沿悬挑的宽薄扁平件）；若最近桌边正前方仅被可移动家具（如椅子、矮凳或小推车）阻挡，优先先将其推开或贴地拖离再以 `rebake_navmesh=true` 就近停靠，切忌耗费数千步绕行到目标深入桌内（> 0.45 m）难以探及背面的远边。特别注意带升降托台（`left_joint` / `support_area`）的移动双臂底盘：在高升降位贴近桌下椅子或低矮家具停靠时虽然移动本身无碰，但下探桌面降低 `left_joint` 时宽大的 `support_area` 会撞上椅背/家具顶面——操作前先将邻近桌边的可移动椅子拉离或错开其投影区，确保 `support_area` 垂直下降有净空。
 - 同一工作台需兼顾取物与放置两处目标时，传入 `secondary_label` 或 `secondary_target_point_env_m` 筛选联合可达站位。
 - 面向铰接门/抽屉或周围障碍紧凑时，用 `clearance_margin_m` 预留门扇摆动与回转净空，或用 `approach_angles_deg`、`facing_offset_rad`、`standoff_m` 指定无遮挡进场方向。
 - 优先选择 `arm_reachable=true`、`in_comfort_reach=true` 且 `line_of_sight_clear=true` 的候选，结合 `preferred_arm`、`recommended_lift_position_m` 与 `submittable_action` 提交移动。

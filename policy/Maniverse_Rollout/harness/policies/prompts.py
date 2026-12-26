@@ -247,7 +247,8 @@ def operating_notes(context, tools):
     if move and "via_poses" in move.schema.get("properties", {}):
         notes.append(
             "In kind='pose', never combine via_poses with contact_label, support_label, or candidate_id—"
-            "split into a transit pose group (with optional via_poses) followed by a separate contact/support group."
+            "split into a transit pose group (with optional via_poses) followed by a separate contact/support group. "
+            "Keep loaded carry via_poses concise (1–2 clearance waypoints max) to avoid burning 1,000+ ticks on long detours."
         )
     if fresh_lift:
         notes.append("For the object with a measured independent lift, check the remaining delivery route "
@@ -502,6 +503,17 @@ def operating_notes(context, tools):
             "Base direct-path collision or unexpected contact: stop repeating direct=true straight-line strafes or "
             "in-place turns next to obstacles. Switch to plan_navigation(direct=false) (NavMesh) or propose_base_pose "
             "for a clear docking pose, or back straight away from the reported obstacle along the open side first."
+        )
+    if "premature_end_attempt" in rejected:
+        notes.append(
+            "premature_end_attempt: substantial ticks and wall time still remain and no forbid rule failed. "
+            "Treat stage_budget as a rough estimate rather than a stop trigger—keep advancing from your latest "
+            "progress, switch arms/approach, or move a blocking movable obstacle aside."
+        )
+    if isinstance(context.get("stage_budget"), dict) and context.get("remaining_ticks", 0) >= 1500:
+        notes.append(
+            "Budget discipline: treat stage_budget as a pacing hint, not a reason to give up—do not call "
+            "end_attempt(outcome='blocked') for tick/wall estimates while >=1,500 ticks and >=300s remain."
         )
     if "contact_body_is_not_joint_moving_link" in rejected or "unknown_contact_body" in rejected:
         notes.append(

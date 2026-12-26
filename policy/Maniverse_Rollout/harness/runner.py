@@ -286,6 +286,9 @@ class Episode:
         self._empty_proposal_streak = {}
         self._arm_exec_counts = {}
         self._arm_fail_streak = {}
+        self._premature_blocked_rejections = 0
+        self._saw_missing_collision_geometry = False
+        self._last_obs_env_failed = False
 
     def _reset_tick_planning_spend(self):
         self.tick_heavy_calls = 0
@@ -488,6 +491,7 @@ class Episode:
         self._empty_proposal_streak.clear()
         self._arm_exec_counts.clear()
         self._arm_fail_streak.clear()
+        self._premature_blocked_rejections = 0
         self._reset_tick_planning_spend()
         verification = dict(res.get("prefix_verification") or {})
         if verification.get("status") != "failed":
@@ -1613,7 +1617,34 @@ class Episode:
         if name == "submit_trajectory":
             return self.trajectory(args, request)
         if name == END.name:
-            outcome.update(model_reason=args["reason"][:1000], model_outcome=args.get("outcome", "blocked"))
+            model_outcome = args.get("outcome", "blocked")
+            if (model_outcome == "blocked"
+                    and self._premature_blocked_rejections < 1
+                    and not self._last_obs_env_failed
+                    and not self._saw_missing_collision_geometry):
+                remaining_ticks = self.job.get("max_ticks", 0) - self.ticks
+                remaining_wall_s = max(0, int(self.deadline - time.monotonic()))
+                policy_usage = getattr(self.policy, "usage", None) if self.policy is not None else None
+                used_calls = (policy_usage.get("api_calls", 0) if isinstance(policy_usage, dict) else 0) + self.prior_usage.get("api_calls", 0)
+                max_calls = self.job.get("max_api_calls")
+                remaining_calls = (max_calls - used_calls) if isinstance(max_calls, int) else 999
+                if remaining_ticks >= 1500 and remaining_wall_s >= 300 and remaining_calls >= 8:
+                    self._premature_blocked_rejections += 1
+                    return {
+                        "rejected": "premature_end_attempt",
+                        "remaining_ticks": remaining_ticks,
+                        "remaining_wall_seconds": remaining_wall_s,
+                        "remaining_api_calls": remaining_calls,
+                        "recovery": (
+                            f"Substantial budget remains ({remaining_ticks} ticks, {remaining_wall_s}s wall, "
+                            f"{remaining_calls} turns) and no forbid/failure rule was triggered. Do not abandon "
+                            "a recoverable subgoal due to conservative tick estimates—continue from your latest "
+                            "progress or pivot strategy (switch arm, clear a blocking movable obstacle, or use a "
+                            "direct short move). Only call end_attempt(outcome='blocked') again if a genuine "
+                            "non-budget physical impasse persists."
+                        ),
+                    }
+            outcome.update(model_reason=args["reason"][:1000], model_outcome=model_outcome)
             if not self.spec.evaluator_bound and outcome["model_outcome"] == "completed":
                 self.feedback = Feedback(terminated=True, reason="model_finished_unscored")
             else:
@@ -1791,6 +1822,8 @@ class Episode:
                 if wants_images:
                     with measure_seconds(self.timing_seconds, "observation"):
                         obs_images = tuple(self.env.observe_images() or ())
+            rs = observation.state.get("reward_status") if isinstance(observation.state, dict) else None
+            self._last_obs_env_failed = bool(isinstance(rs, dict) and rs.get("env_failed"))
             calls = self.request(context, (*obs_images, *self.attachments), tools)
             request = self.policy.usage["api_calls"]
             self.attachments.clear()
@@ -1873,6 +1906,8 @@ class Episode:
                 except RejectedAction as error:
                     result = error.report()
                 serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                if "scene_collision_geometry_missing" in serialized:
+                    self._saw_missing_collision_geometry = True
                 model_result = self._record_read_side_effects(
                     name, args, result, serialized, request, index, batch=batch,
                 )

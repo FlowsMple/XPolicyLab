@@ -1125,6 +1125,66 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertIn("-tool_axis", notes)
         self.assertIn("never combine via_poses with contact_label", notes)
 
+    def test_round17_premature_blocked_end_attempt_guard_and_notes(self):
+        from types import SimpleNamespace
+        with TemporaryDirectory() as tmp:
+            fake_policy = SimpleNamespace(usage={"api_calls": 24})
+            ep = Episode(
+                object(), fake_policy,
+                {"max_ticks": 8000, "max_api_calls": 64},
+                Path(tmp), time.monotonic() + 750,
+            )
+            ep.spec = SimpleNamespace(action=SimpleNamespace(name="move"), evaluator_bound=True)
+            ep.ticks = 5033  # 2967 ticks, ~750s wall, 40 calls remaining (Run 146 scenario)
+            outcome = {"status": "running"}
+
+            # 1. First premature end_attempt(blocked) with ample budget is rejected once
+            res1 = ep.dispatch("end_attempt", {"outcome": "blocked", "reason": "insufficient ticks"}, 24, {}, outcome)
+            self.assertEqual(res1.get("rejected"), "premature_end_attempt")
+            self.assertFalse(ep.feedback.truncated)
+            self.assertNotIn("model_outcome", outcome)
+
+            # 2. Second end_attempt(blocked) is permitted cleanly so a genuinely stuck model can exit
+            res2 = ep.dispatch("end_attempt", {"outcome": "blocked", "reason": "persists"}, 25, {}, outcome)
+            self.assertEqual(res2.get("reason"), "model_ended_attempt")
+            self.assertTrue(ep.feedback.truncated)
+
+            # 3. env_failed=True allows immediate end_attempt(blocked) on first call
+            ep_fail = Episode(
+                object(), fake_policy,
+                {"max_ticks": 8000, "max_api_calls": 64},
+                Path(tmp), time.monotonic() + 750,
+            )
+            ep_fail.spec = ep.spec
+            ep_fail.ticks = 1000
+            ep_fail._last_obs_env_failed = True
+            res_fail = ep_fail.dispatch("end_attempt", {"outcome": "blocked", "reason": "forbid breached"}, 5, {}, {})
+            self.assertEqual(res_fail.get("reason"), "model_ended_attempt")
+            self.assertTrue(ep_fail.feedback.truncated)
+
+            # 4. Tight remaining ticks (< 1500) allows immediate end_attempt(blocked) on first call
+            ep_tight = Episode(
+                object(), fake_policy,
+                {"max_ticks": 8000, "max_api_calls": 64},
+                Path(tmp), time.monotonic() + 750,
+            )
+            ep_tight.spec = ep.spec
+            ep_tight.ticks = 7000
+            res_tight = ep_tight.dispatch("end_attempt", {"outcome": "blocked", "reason": "low ticks"}, 40, {}, {})
+            self.assertEqual(res_tight.get("reason"), "model_ended_attempt")
+            self.assertTrue(ep_tight.feedback.truncated)
+
+            # 5. Operating notes fire for premature_end_attempt & stage_budget pacing discipline
+            move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "navigate"]}}})
+            notes = "\n".join(operating_notes({
+                "native_tick": 5033,
+                "remaining_ticks": 2967,
+                "stage_budget": {"wall_limited_ticks_after_next_decision": 1200},
+                "recent_decisions": [{"tool": "end_attempt", "before_tick": 5033, "after_tick": 5033, "result": res1}],
+            }, [move_tool]))
+            self.assertIn("premature_end_attempt", notes)
+            self.assertIn("Budget discipline", notes)
+
 
 if __name__ == "__main__":
     unittest.main()
