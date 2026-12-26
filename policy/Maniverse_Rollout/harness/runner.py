@@ -15,7 +15,7 @@ from jsonschema import Draft202012Validator
 from .artifacts import write_json
 from .contracts import (
     Feedback, RejectedAction, RetryablePolicyError, RolloutLimit, Tool, ToolResult,
-    check_running,
+    check_running, is_stopped as is_stopped,
 )
 from .runtime.action_receipt import RECEIPT_LIMIT, compact_action_receipt, resolved_pose_actions
 from .runtime.program_tool import (
