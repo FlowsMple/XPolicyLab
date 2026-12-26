@@ -1238,6 +1238,69 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertIn("wide-open (>=60 deg) hinged door/panel", jaw_notes)
         self.assertIn("skip propose_edge_grasp and articulate", jaw_notes)
 
+    def test_round20_recovery_retires_insufficient_alternatives_even_with_blocked_arms(self):
+        q = RecoveryQueue()
+        calls = []
+
+        def compare_insufficient(kind, pending, *, remaining_ticks):
+            del remaining_ticks
+            calls.append((kind, q.tick, pending["failed_tick"]))
+            return {
+                "status": "insufficient_alternatives",
+                "options": [],
+                "blocked_arms": {"right_arm": "jaw_contact_present"},
+            }
+
+        # 1. Failed pick registers grasp recovery; first insufficient_alternatives retires even with blocked_arms
+        q.observe(
+            [{"kind": "pick", "arm": "right_arm", "label": "item", "candidate_id": "c1"}],
+            {"interrupted": "grasp_contact_unconfirmed", "arm": "right_arm", "label": "item"},
+            300, 354, {},
+        )
+        entries = list(q.comparisons(compare_insufficient, remaining_ticks=5000))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["comparison"]["status"], "insufficient_alternatives")
+        self.assertNotIn("item", q.grasps)
+        self.assertFalse(q.current)
+
+        # Moving the previously blocked arm must NOT re-fire a stale probe for failed_tick=354
+        q.observe([{"kind": "hand", "arm": "right_arm", "preshape": "open"}], {"arrived": True}, 354, 400, {})
+        q.observe([{"kind": "pose", "arm": "right_arm", "pose": [0, 0, 1, 1, 0, 0, 0]}], {"arrived": True}, 400, 500, {})
+        self.assertEqual(list(q.comparisons(compare_insufficient, remaining_ticks=4500)), [])
+        self.assertEqual(len(calls), 1)
+
+        # 2. Prerequisite status (await_open_gripper) still re-arms cleanly when blocked arm moves,
+        #    and then retires cleanly once the subsequent full probe returns insufficient_alternatives
+        q2 = RecoveryQueue()
+        seq = iter([
+            {"status": "await_open_gripper", "blocked_arms": {"right_arm": "gripper_not_open"}},
+            {"status": "insufficient_alternatives", "options": [], "blocked_arms": {"right_arm": "still_busy"}},
+        ])
+        q2_calls = []
+
+        def compare_seq(kind, pending, *, remaining_ticks):
+            del kind, pending, remaining_ticks
+            q2_calls.append(q2.tick)
+            return next(seq)
+
+        q2.observe(
+            [{"kind": "pick", "arm": "right_arm", "label": "item", "candidate_id": "c1"}],
+            {"interrupted": "grasp_contact_unconfirmed", "arm": "right_arm", "label": "item"},
+            300, 354, {},
+        )
+        e1 = list(q2.comparisons(compare_seq, remaining_ticks=5000))
+        self.assertEqual(e1[0]["comparison"]["status"], "await_open_gripper")
+        self.assertIn("item", q2.grasps)
+        q2.observe([{"kind": "hand", "arm": "right_arm", "preshape": "open"}], {"arrived": True}, 354, 420, {})
+        e2 = list(q2.comparisons(compare_seq, remaining_ticks=4500))
+        self.assertEqual(e2[0]["comparison"]["status"], "insufficient_alternatives")
+        self.assertNotIn("item", q2.grasps)
+        self.assertFalse(q2.current)
+        # Further moves by right_arm never re-fire
+        q2.observe([{"kind": "pose", "arm": "right_arm", "pose": [0, 0, 1, 1, 0, 0, 0]}], {"arrived": True}, 420, 500, {})
+        self.assertEqual(list(q2.comparisons(compare_seq, remaining_ticks=4000)), [])
+        self.assertEqual(q2_calls, [354, 420])
+
 
 if __name__ == "__main__":
     unittest.main()

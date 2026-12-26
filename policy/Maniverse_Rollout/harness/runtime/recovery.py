@@ -501,11 +501,19 @@ class RecoveryQueue:
                     self.current.pop((kind, key), None)
                     retired = True
             else:
-                pending["last_status"] = result.get("status")
-                pending["observed_arms"] = sorted({*result.get("touching_arms", ()), *result.get("blocked_arms", {})})
-                if ((result.get("status") == "unavailable" and result.get("reason") in _GRASP_TERMINAL_REASONS)
-                        or (result.get("status") in ("insufficient_alternatives", "comparison_unavailable")
-                            and not pending["observed_arms"])):
+                status = result.get("status")
+                pending["last_status"] = status
+                observed_arms = sorted({*result.get("touching_arms", ()), *result.get("blocked_arms", {})})
+                if status not in _GRASP_PREREQUISITE_STATUSES:
+                    pending["full_probes"] = pending.get("full_probes", 0) + 1
+                # Cap re-probing on permanently blocked arms to avoid repeating costly multi-page comparisons.
+                pending["observed_arms"] = (
+                    observed_arms
+                    if status in _GRASP_PREREQUISITE_STATUSES or pending.get("full_probes", 0) < 2
+                    else []
+                )
+                if ((status == "unavailable" and result.get("reason") in _GRASP_TERMINAL_REASONS)
+                        or status in ("insufficient_alternatives", "comparison_unavailable")):
                     self.grasps.pop(key, None)
                     self.current.pop((kind, key), None)
                     retired = True
