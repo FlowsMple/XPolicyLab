@@ -1075,6 +1075,56 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         notes_search = "\n".join(operating_notes(ctx_search, [move_tool, Tool("propose_edge_grasp", "Edge", {"type": "object"})]))
         self.assertIn("Multi-body articulated carry guard", notes_search)
 
+    def test_round16_local_single_arm_lock_and_disengage_nonfinger_contact_notes(self):
+        with TemporaryDirectory() as tmp:
+            ep = Episode(object(), None, {"max_ticks": 1000}, Path(tmp), time.monotonic() + 30)
+            state_free = {
+                "tool_pose": {"left_arm": [0, 0, 1, 1, 0, 0, 0], "right_arm": [0, 0, 1, 1, 0, 0, 0]},
+                "active_contacts_summary": {"held": {}},
+            }
+            # Simulate balanced earlier stage: left_arm ran 10 times, right_arm ran 10 times
+            ep._arm_exec_counts = {"left_arm": 10, "right_arm": 10}
+            # 3 failures on right_arm while left_arm was active earlier -> no global lock yet
+            for t in (100, 150, 200):
+                ep.observe_execution(
+                    [{"kind": "pose", "arm": "right_arm", "pose": [0.1, 0, 1, 1, 0, 0, 0]}],
+                    {"rejected": "placement_terminal_hand_collision"}, t, t,
+                )
+            self.assertIsNone(ep._single_arm_lock_warning(state_free))
+            # 4th consecutive failure on right_arm while left_arm sits empty -> triggers local lock
+            ep.observe_execution(
+                [{"kind": "pose", "arm": "right_arm", "pose": [0.1, 0, 1, 1, 0, 0, 0]}],
+                {"rejected": "placement_terminal_hand_collision"}, 200, 200,
+            )
+            warn = ep._single_arm_lock_warning(state_free)
+            self.assertIsNotNone(warn)
+            self.assertEqual(warn["blocked_arm"], "right_arm")
+            self.assertEqual(warn["idle_arms"], ["left_arm"])
+            self.assertEqual(warn["consecutive_arm_failures"], 4)
+            # If left_arm is holding something, do not treat it as idle
+            state_busy = {
+                "tool_pose": state_free["tool_pose"],
+                "active_contacts_summary": {"held": {"left_arm": "other_part"}},
+            }
+            self.assertIsNone(ep._single_arm_lock_warning(state_busy))
+
+        move_tool = Tool("move", "Move", {"type": "object", "properties": {
+            "kind": {"enum": ["pose", "disengage", "home"]},
+            "via_poses": {"type": "array"},
+        }})
+        notes = "\n".join(operating_notes({
+            "native_tick": 300,
+            "recent_decisions": [{
+                "tool": "submit_trajectory",
+                "before_tick": 250,
+                "after_tick": 300,
+                "result": {"groups": [{"rejected": "disengage_nonfinger_contact"}]},
+            }],
+        }, [move_tool]))
+        self.assertIn("disengage_nonfinger_contact", notes)
+        self.assertIn("-tool_axis", notes)
+        self.assertIn("never combine via_poses with contact_label", notes)
+
 
 if __name__ == "__main__":
     unittest.main()

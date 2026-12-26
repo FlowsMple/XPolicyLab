@@ -244,6 +244,11 @@ def operating_notes(context, tools):
                      "Compare effect.progress_mm and reference drift with the intended change. "
                      "On reference_disturbed stop and remeasure. Do not confirm contact with unintended fixtures. "
                      "A tracking error can coexist with useful progress. Verify grip and clearance before replanning.")
+    if move and "via_poses" in move.schema.get("properties", {}):
+        notes.append(
+            "In kind='pose', never combine via_poses with contact_label, support_label, or candidate_id—"
+            "split into a transit pose group (with optional via_poses) followed by a separate contact/support group."
+        )
     if fresh_lift:
         notes.append("For the object with a measured independent lift, check the remaining delivery route "
                      "using the actual grip. At an opening, verify clearance for the object and holding hand. "
@@ -426,6 +431,13 @@ def operating_notes(context, tools):
             "surface, already clear, or detaching from an unloaded articulated link, open the gripper directly or "
             "retreat along a short collision-free pose waypoint instead of repeating disengage."
         )
+    if "disengage_nonfinger_contact" in rejected:
+        notes.append(
+            "disengage_nonfinger_contact: palm or gripper base touches the object at low/zero load after opening. "
+            "Stop retrying disengage or lifting straight up (+Z can hook a wider/tapered upper rim); withdraw "
+            "horizontally backward along -tool_axis clear of the object's radius before lifting +Z (using "
+            "confirm_collision=true only if intentional grazing contact is reported)."
+        )
     if "measured_payload_requires_carry_label" in rejected:
         notes.append(
             "measured_payload_requires_carry_label: the gripper currently holds a load-bearing object. Pass "
@@ -547,8 +559,8 @@ def operating_notes(context, tools):
             )
         if "home" in stall_kinds:
             notes.append(
-                "Repeated home stall detected: clear nearby contact via disengage or a short collision-free "
-                "retreat waypoint before calling home."
+                "Repeated home stall detected: clear nearby contact via disengage or a short clear upward/away "
+                "pose retreat waypoint before calling home instead of chaining confirm_collision through obstacles."
             )
         if any(isinstance(row, dict) and row.get("last_reason") == "object_slip" for row in stalls):
             notes.append(

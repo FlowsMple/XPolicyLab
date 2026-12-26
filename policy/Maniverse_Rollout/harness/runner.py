@@ -745,7 +745,7 @@ class Episode:
         idle_arms = [
             a for a in all_arms
             if a != worst_arm and not held.get(a)
-            and self._arm_exec_counts.get(a, 0) <= max(1, blocked_execs // 4)
+            and (worst_streak >= 4 or self._arm_exec_counts.get(a, 0) <= max(1, blocked_execs // 4))
         ]
         if not idle_arms:
             return None
