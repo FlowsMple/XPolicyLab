@@ -659,24 +659,39 @@ _NON_CLOSING_HAND_PRESHAPES = frozenset({
 })
 
 
-def _closes_hand(action):
+_HAND_FINGERS = ("thumb", "index", "middle", "ring", "pinky")
+
+
+def _closes_hand(action, execution):
     if not isinstance(action, dict) or action.get("kind") not in ("gripper", "hand"):
         return False
-    if action["kind"] == "hand" and _finite_nonneg(action.get("closure")):
-        return action["closure"] > 0.5
     opening = action.get("opening")
-    if _finite_nonneg(opening):
-        return opening < 0.5
-    if action["kind"] != "hand":
-        return False
-    fingers = action.get("fingers")
-    if isinstance(fingers, dict) and any(_finite_nonneg(v) and v > 0.5 for v in fingers.values()):
-        return True
-    preshape = _nonempty_str(action.get("preshape"))
-    if preshape:
-        key = preshape.strip().lower().replace("-", "_").replace(" ", "_")
-        return key not in _NON_CLOSING_HAND_PRESHAPES
-    return False
+    if action["kind"] == "gripper":
+        return _finite_nonneg(opening) and opening < 0.5
+
+    # The adapter resolves implicit preshapes before execution. Only use this arm's receipt.
+    arm = action.get("arm")
+    receipt = _mapping(_mapping(execution.get("arms")).get(arm))
+    if not receipt and arm and execution.get("arm") == arm:
+        receipt = execution
+    closure = receipt.get("target_closure")
+    if not _finite_nonneg(closure):
+        closure = action.get("closure")
+    if _finite_nonneg(closure):
+        closing = closure > 0.5
+    elif _finite_nonneg(opening):
+        closing = opening < 0.5
+    else:
+        preshape = _nonempty_str(action.get("preshape"))
+        key = preshape.strip().lower().replace("-", "_").replace(" ", "_") if preshape else ""
+        closing = bool(key) and key not in _NON_CLOSING_HAND_PRESHAPES
+
+    # Per-finger targets override the global value, even for an explicitly open hand.
+    overrides = {str(k).strip().lower(): v for k, v in _mapping(action.get("fingers")).items()}
+    return any(
+        overrides[name] > 0.5 if _finite_nonneg(overrides.get(name)) else closing
+        for name in _HAND_FINGERS
+    )
 
 
 def _check_supported(label, exec_map, prog_map, obs_map):
@@ -891,7 +906,7 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
     if (isinstance(actions, list) and isinstance(next_actions, list)
             and any(isinstance(a, dict) and a.get("kind") not in ("home", "hand", "gripper") for a in next_actions)):
         for action in actions:
-            if not _closes_hand(action):
+            if not _closes_hand(action, exec_map):
                 continue
             arm_name = _nonempty_str(action.get("arm"))
             checked.append("closing_gripper_contact")

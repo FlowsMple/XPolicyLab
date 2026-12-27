@@ -1446,6 +1446,39 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertNotIn("prefer replaying up to the latest", notes)
         self.assertIn("rewinding past already-recovered early events", notes)
 
+    def test_hand_gate_uses_effective_finger_targets_before_next_motion(self):
+        overrides = dict.fromkeys(("thumb", "index", "middle", "ring", "pinky"), 0.75)
+        cases = (
+            ({"preshape": "power_wrap"}, "REPLAN"),
+            ({"preshape": "power_wrap", "closure": 0.92}, "REPLAN"),
+            ({"closure": 0.1, "fingers": overrides}, "REPLAN"),
+            ({"opening": 0.9, "fingers": {"thumb": 0.8}}, "REPLAN"),
+            ({"closure": 0.9, "fingers": dict.fromkeys(overrides, 0.1)}, "CONTINUE"),
+            ({"preshape": "open"}, "CONTINUE"),
+        )
+        for command, decision in cases:
+            with self.subTest(command=command):
+                result = evaluate_deterministic_gate(
+                    {"require_arrived": True},
+                    {"arm": "left", "applied_ticks": 40, "is_grasp_contact": False},
+                    {}, {"native_tick": 40, "active_contacts_summary": {"held": {}}},
+                    actions=[{"kind": "hand", "arm": "left", "contact_label": "cube", **command}],
+                    next_actions=[{"kind": "pose", "arm": "left"}],
+                )
+                self.assertEqual(result["decision"], decision)
+
+    def test_hand_gate_uses_only_the_closing_arms_receipt(self):
+        action = {"kind": "hand", "arm": "left", "fingers": {"thumb": 0.1}}
+        for arm, expected in (("left", "REPLAN"), ("right", "CONTINUE")):
+            with self.subTest(arm=arm):
+                result = evaluate_deterministic_gate(
+                    {"require_arrived": True},
+                    {"arrived": True, "arms": {arm: {"target_closure": 0.92}}},
+                    {}, {"active_contacts_summary": {"held": {}}},
+                    actions=[action], next_actions=[{"kind": "pose", "arm": "left"}],
+                )
+                self.assertEqual(result["decision"], expected)
+
     def test_round27_trajectory_gate_hand_close_unlabelled_receipts_bimanual_and_contradictions(self):
         from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
 
