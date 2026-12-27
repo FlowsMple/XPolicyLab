@@ -11,14 +11,14 @@ import unittest
 
 import numpy as np
 
-from Maniverse_Rollout.harness import config
-from Maniverse_Rollout.harness.contracts import EnvironmentSpec, Feedback, Image, Observation, StepResult, Tool
-from Maniverse_Rollout.harness.policies import build_policy
-from Maniverse_Rollout.harness.policies.antigravity import AntigravityCLIPolicy
-from Maniverse_Rollout.harness.policies.flash_replay import FlashReplayPolicy
-from Maniverse_Rollout.harness.runner import run_episode
-from Maniverse_Rollout.harness.runtime.query_context import CurrentTickQueries, arguments_key
-from Maniverse_Rollout.harness.runtime.symbolic_plan import (
+from XPolicyLab.policy.Maniverse_Rollout.harness import config
+from XPolicyLab.policy.Maniverse_Rollout.harness.contracts import EnvironmentSpec, Feedback, Image, Observation, StepResult, Tool
+from XPolicyLab.policy.Maniverse_Rollout.harness.policies import build_policy
+from XPolicyLab.policy.Maniverse_Rollout.harness.policies.antigravity import AntigravityCLIPolicy
+from XPolicyLab.policy.Maniverse_Rollout.harness.policies.flash_replay import FlashReplayPolicy
+from XPolicyLab.policy.Maniverse_Rollout.harness.runner import run_episode
+from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.query_context import CurrentTickQueries, arguments_key
+from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.symbolic_plan import (
     apply_relative_pose,
     extract_symbolic_plan,
     relative_pose,
@@ -144,8 +144,8 @@ class TestConfigPostmortemAndFlash(unittest.TestCase):
 
 class TestStallDetectionGatesAndPlanPnpReceipts(unittest.TestCase):
     def test_physical_progress_stall_detection_and_general_operating_notes(self):
-        from Maniverse_Rollout.harness.policies.prompts import operating_notes, proposal_notes
-        from Maniverse_Rollout.harness.runtime.progress import PhysicalProgress
+        from XPolicyLab.policy.Maniverse_Rollout.harness.policies.prompts import operating_notes, proposal_notes
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.progress import PhysicalProgress
 
         prog = PhysicalProgress()
         # Repeated articulate failures on the same joint with varying targets -> action_stall!
@@ -234,7 +234,7 @@ class TestStallDetectionGatesAndPlanPnpReceipts(unittest.TestCase):
         self.assertTrue(any("container/articulated support" in n for n in pnp_fail))
 
     def test_deterministic_gate_handles_hand_touch_and_disengage_fail_closed(self):
-        from Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
 
         # Hand preshape group without `arrived` key passes when actions are hand-only and applied_ticks > 0
         hand_ok = evaluate_deterministic_gate(
@@ -298,7 +298,7 @@ class TestStallDetectionGatesAndPlanPnpReceipts(unittest.TestCase):
         self.assertFalse(dis_fail["passed"])
 
     def test_query_context_preserves_plan_pick_and_place_receipt_and_evidence(self):
-        from Maniverse_Rollout.harness.runtime.query_context import planning_evidence
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.query_context import planning_evidence
 
         cache = CurrentTickQueries()
         pnp_result = {
@@ -782,10 +782,10 @@ class TestAntigravityStandbyPrewarm(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
             with patch(
-                "Maniverse_Rollout.harness.policies.antigravity._PersistentAgySession",
+                "XPolicyLab.policy.Maniverse_Rollout.harness.policies.antigravity._PersistentAgySession",
                 _FakeSession,
             ), patch(
-                "Maniverse_Rollout.harness.policies.antigravity._agy_supports_stream_json",
+                "XPolicyLab.policy.Maniverse_Rollout.harness.policies.antigravity._agy_supports_stream_json",
                 return_value=True,
             ):
                 policy = AntigravityCLIPolicy(model="gemini-4-neon", output=out, persistent=True, effort="high")
@@ -899,9 +899,9 @@ class TestIter3HarnessAndFlashUpgrades(unittest.TestCase):
             self.assertAlmostEqual(env.step_calls[1]["via_poses"][0][1], 0.15, places=5)
 
     def test_compute_hand_grasp_planning_evidence_and_multigroup_final_expectation_and_prompt_notes(self):
-        from Maniverse_Rollout.harness.policies.prompts import operating_notes
-        from Maniverse_Rollout.harness.runtime.query_context import planning_evidence
-        from Maniverse_Rollout.harness.runtime.trajectory import validate_groups
+        from XPolicyLab.policy.Maniverse_Rollout.harness.policies.prompts import operating_notes
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.query_context import planning_evidence
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.trajectory import validate_groups
 
         # 1. compute_hand_grasp & compute_grasp preserve candidate + poses in planning_evidence
         chg = {
@@ -1082,7 +1082,7 @@ class TestIter3HarnessAndFlashUpgrades(unittest.TestCase):
             self.assertAlmostEqual(act1["target_pose"][1], 1.6, places=4)
 
     def test_deterministic_gate_blocks_bare_air_grasp_before_motion_group(self):
-        from Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
 
         close_actions = [{"arm": "left_arm", "kind": "gripper", "opening": 0.0}]
         nav_next = [{"kind": "navigate", "relative_xy_yaw": {"dy_m": -0.3, "frame": "env"}, "direct": True}]
@@ -1125,8 +1125,8 @@ class TestIter3HarnessAndFlashUpgrades(unittest.TestCase):
         self.assertTrue(before_home["passed"])
 
     def test_applicable_skills_filters_inapplicable_capabilities(self):
-        from Maniverse_Rollout.harness.contracts import EnvironmentSpec, Tool
-        from Maniverse_Rollout.harness.runtime.skills import applicable_skills
+        from XPolicyLab.policy.Maniverse_Rollout.harness.contracts import EnvironmentSpec, Tool
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.skills import applicable_skills
 
         skills = {
             "dexterous-hand-manipulation": {"name": "dexterous-hand-manipulation", "description": "hand", "text": "x"},

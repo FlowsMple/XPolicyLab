@@ -560,7 +560,7 @@ class Episode:
                                "recommended_step": (self._prev_context or {}).get("recommended_step"),
                                "estimated_seconds": estimate, "remaining_seconds": remaining}
         try:
-            res = replay_fn(self.env, self._prev_source_dir, stop_tick, self.deadline, self.output)
+            res = replay_fn(self.env, self._prev_source_dir, stop_tick, self.deadline - remaining / 2, self.output)
         except RejectedAction:
             raise  # The adapter guarantees no simulation step was attempted.
         except Exception as error:  # noqa: BLE001 - an adapter failure can leave physical progress unknown
@@ -1214,7 +1214,7 @@ class Episode:
         logged_input = {**args, "groups": selected["groups"]} if selected is not None else args
         return logged_input, selection
 
-    def review(self, groups, execution, submission, preflight=None, *, observation=None, gate_result=None):
+    def review(self, groups, execution, submission, preflight=None, *, observation=None, gate_result=None, call_index=None):
         if observation is None:
             observation = self.observe()
         context = {"mode": "checkpoint", "task": self.spec.instruction, "native_tick": self.ticks,
@@ -1239,12 +1239,15 @@ class Episode:
             verdict = {"decision": "REPLAN", "reason": str(error)}
         trace_row = {"request": self.policy.usage["api_calls"],
                      "submission": submission, "tick": self.ticks, "calls": calls, **verdict}
+        if call_index is not None:
+            trace_row["call_index"] = call_index
         if gate_result is not None:
             trace_row["deterministic_gate"] = gate_result
         trace_event(self.trace, "checkpoint", trace_row)
         return verdict
 
-    def trajectory(self, plan, submission, *, candidate_selection=None):
+    def trajectory(self, plan, submission, *, candidate_selection=None, call_index=None):
+        binding = {"call_index": call_index} if call_index is not None else {}
         if candidate_selection is None and "candidates" in plan and "groups" not in plan:
             validate_trajectory_plan(plan, self.spec.simultaneous_key, getattr(self.spec, "solo_action_schemas", ()))
             selected, rejected_candidates, screen = self._select_trajectory_candidate(plan, submission)
@@ -1297,7 +1300,7 @@ class Episode:
             before = self.ticks
             execution = self.execute(group["actions"])
             results.append(execution)
-            self.record_result("group_result", {"request": submission, "group": number, "before_tick": before,
+            self.record_result("group_result", {**binding, "request": submission, "group": number, "before_tick": before,
                                "after_tick": self.ticks, "actions": group["actions"], "result": execution})
             if number == len(groups):
                 if len(groups) >= 2 and isinstance(group.get("expectation"), str) and group["expectation"].strip():
@@ -1329,7 +1332,7 @@ class Episode:
                 if gate_verdict["passed"]:
                     self.deterministic_checkpoints_passed += 1
                     trace_event(self.trace, "checkpoint", {
-                        "request": submission, "submission": submission, "tick": self.ticks,
+                        **binding, "request": submission, "submission": submission, "tick": self.ticks,
                         "calls": [], **gate_verdict,
                     })
                     report["checkpoint"] = gate_verdict
@@ -1344,7 +1347,7 @@ class Episode:
                     try:
                         verdict = self.review(
                             [group, next_group], execution, submission, preflight,
-                            observation=observation, gate_result=gate_verdict,
+                            observation=observation, gate_result=gate_verdict, call_index=call_index,
                         )
                     except RolloutLimit as error:
                         trace_event(self.trace, "checkpoint_discarded", {"submission": submission, "tick": self.ticks,
@@ -1360,7 +1363,7 @@ class Episode:
                         break
                     continue
                 trace_event(self.trace, "checkpoint", {
-                    "request": submission, "submission": submission, "tick": self.ticks,
+                    **binding, "request": submission, "submission": submission, "tick": self.ticks,
                     "calls": [], **gate_verdict,
                 })
                 report["checkpoint"] = gate_verdict
@@ -1371,7 +1374,7 @@ class Episode:
                 report["pending_discard_reason"] = "deterministic_gate_failed"
                 break
             try:
-                verdict = self.review([group, next_group], execution, submission, preflight)
+                verdict = self.review([group, next_group], execution, submission, preflight, call_index=call_index)
             except RolloutLimit as error:
                 trace_event(self.trace, "checkpoint_discarded", {"submission": submission, "tick": self.ticks,
                             "reason": str(error)})
@@ -1655,8 +1658,8 @@ class Episode:
                         self._validate_tool_args(sub_name, sub_args, self._active_validators)
                     first_image = len(self.attachments)
                     result = (
-                        self.trajectory(row["input"], request, candidate_selection=candidate_selection)
-                        if candidate_selection is not None
+                        self.trajectory(row["input"], request, candidate_selection=candidate_selection, call_index=call_tag)
+                        if sub_name == "submit_trajectory"
                         else self.dispatch(sub_name, sub_args, request, skills, outcome)
                     )
                     if len(self.attachments) > first_image:

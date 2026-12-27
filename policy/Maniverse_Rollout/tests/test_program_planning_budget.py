@@ -4,9 +4,9 @@ from __future__ import annotations
 import time
 import unittest
 
-from Maniverse_Rollout.harness import config
-from Maniverse_Rollout.harness.contracts import RejectedAction
-from Maniverse_Rollout.harness.runtime.program_tool import (
+from XPolicyLab.policy.Maniverse_Rollout.harness import config
+from XPolicyLab.policy.Maniverse_Rollout.harness.contracts import RejectedAction
+from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.program_tool import (
     DEFAULT_MAX_HEAVY_TOOL_CALLS,
     DEFAULT_MAX_HEAVY_TOOL_SECONDS,
     HEAVY_PLANNING_TOOLS,

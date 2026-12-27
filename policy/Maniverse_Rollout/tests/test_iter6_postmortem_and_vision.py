@@ -9,8 +9,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from Maniverse_Rollout.harness import config
-from Maniverse_Rollout.harness.contracts import (
+from XPolicyLab.policy.Maniverse_Rollout.harness import config
+from XPolicyLab.policy.Maniverse_Rollout.harness.contracts import (
     EnvironmentSpec,
     Feedback,
     Image,
@@ -20,12 +20,12 @@ from Maniverse_Rollout.harness.contracts import (
     Tool,
     ToolResult,
 )
-from Maniverse_Rollout.harness.postmortem import (
+from XPolicyLab.policy.Maniverse_Rollout.harness.postmortem import (
     POSTMORTEM_MAX_REQUEST_SECONDS,
     review_attempt,
     run_campaign,
 )
-from Maniverse_Rollout.harness.runner import run_episode
+from XPolicyLab.policy.Maniverse_Rollout.harness.runner import run_episode
 
 
 class _OnDemandDummyEnv:
@@ -175,8 +175,8 @@ class TestIter6PostmortemAndOnDemandVision(unittest.TestCase):
                 "request_seconds": 600,
                 "postmortem": {"wall_seconds": 360},
             })
-            with patch("Maniverse_Rollout.harness.policies.build_policy", side_effect=_fake_build), \
-                 patch("Maniverse_Rollout.harness.postmortem.time.sleep"):
+            with patch("XPolicyLab.policy.Maniverse_Rollout.harness.policies.build_policy", side_effect=_fake_build), \
+                 patch("XPolicyLab.policy.Maniverse_Rollout.harness.postmortem.time.sleep"):
                 rep = review_attempt(src, out1, job_large, None, [], video_reader_factory=_SparseStubVideo)
             self.assertEqual(rep["status"], "finished")
             self.assertEqual(captured_req_secs[-1], POSTMORTEM_MAX_REQUEST_SECONDS)
@@ -189,8 +189,8 @@ class TestIter6PostmortemAndOnDemandVision(unittest.TestCase):
                 "request_seconds": 20,
                 "postmortem": {"wall_seconds": 360},
             })
-            with patch("Maniverse_Rollout.harness.policies.build_policy", side_effect=_fake_build), \
-                 patch("Maniverse_Rollout.harness.postmortem.time.sleep"):
+            with patch("XPolicyLab.policy.Maniverse_Rollout.harness.policies.build_policy", side_effect=_fake_build), \
+                 patch("XPolicyLab.policy.Maniverse_Rollout.harness.postmortem.time.sleep"):
                 rep2 = review_attempt(src, out2, job_tight, None, [], video_reader_factory=_SparseStubVideo)
             self.assertEqual(rep2["status"], "finished")
             self.assertEqual(captured_req_secs[-1], 20)
@@ -224,7 +224,7 @@ class TestIter6PostmortemAndOnDemandVision(unittest.TestCase):
                 (out_dir / "postmortem.json").write_text(json.dumps(rep), encoding="utf-8")
                 return rep
 
-            with patch("Maniverse_Rollout.harness.postmortem.review_attempt", side_effect=_timed_out_review):
+            with patch("XPolicyLab.policy.Maniverse_Rollout.harness.postmortem.review_attempt", side_effect=_timed_out_review):
                 camp = run_campaign(
                     job, out_ok, None, _launch_win_on_2,
                     lambda r: bool(r.get("candidate_success")),
@@ -258,7 +258,7 @@ class TestIter6PostmortemAndOnDemandVision(unittest.TestCase):
                 (out_dir / "postmortem.json").write_text(json.dumps(rep), encoding="utf-8")
                 return rep
 
-            with patch("Maniverse_Rollout.harness.postmortem.review_attempt", side_effect=_quota_review):
+            with patch("XPolicyLab.policy.Maniverse_Rollout.harness.postmortem.review_attempt", side_effect=_quota_review):
                 camp_q = run_campaign(
                     job, out_q, None, _launch_stop,
                     lambda r: False,
@@ -279,7 +279,7 @@ class TestIter6PostmortemAndOnDemandVision(unittest.TestCase):
                 self._make_sealed_attempt(path)
                 return json.loads((path / "run.json").read_text(encoding="utf-8"))
 
-            with patch("Maniverse_Rollout.harness.postmortem.review_attempt", side_effect=_timed_out_review):
+            with patch("XPolicyLab.policy.Maniverse_Rollout.harness.postmortem.review_attempt", side_effect=_timed_out_review):
                 camp_f = run_campaign(
                     job, out_fin, None, _launch_always_stop,
                     lambda r: False,

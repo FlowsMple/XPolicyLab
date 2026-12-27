@@ -320,8 +320,8 @@ def _check_holding(label, arm_filter, exec_map, prog_map, obs_map):
             return False
         grip = _mapping(_mapping(_mapping(objects.get(obj_label)).get("arms")).get(arm_name))
         tfc = _mapping(grip.get("two_finger_contact")).get("status")
-        lift = _mapping(grip.get("independent_lift")).get("status")
-        return tfc == "absent" and lift != "confirmed"
+        lift = _mapping(grip.get("independent_lift"))
+        return tfc == "absent" and not _confirmed_now(lift, obs_map)
 
     if label is not None:
         for arm_name in _mapping(_mapping(objects.get(label)).get("arms")):
@@ -572,6 +572,43 @@ def _check_independent_lift(label_filter, arm_filter, exec_map, prog_map, obs_ma
     return False, "missing confirmed independent lift evidence"
 
 
+def _grasp_pairs(execution, progress, observation):
+    """Enumerate actual (arm, object) bindings, never a product of unrelated observations."""
+    held, observed = _obs_held_map(observation)
+    if observed:
+        yield from held.items()
+        return
+    for label, obj in _mapping(progress.get("objects")).items():
+        for arm in _mapping(_mapping(obj).get("arms")):
+            yield arm, label
+    for receipt in (execution, _mapping(execution.get("contact_close"))):
+        yield receipt.get("arm"), receipt.get("label")
+    for arm, receipt in _mapping(execution.get("arms")).items():
+        yield arm, _mapping(receipt).get("label") or execution.get("label")
+    for arm in _mapping(_mapping(execution.get("transfer_load_sample")).get("arms")):
+        yield arm, execution.get("label")
+
+
+def _same_grasp(checks, label, arm, execution, progress, observation):
+    for candidate_arm, target in _grasp_pairs(execution, progress, observation):
+        if not _nonempty_str(candidate_arm) or not _nonempty_str(target):
+            continue
+        if not _arm_matches(candidate_arm, arm) or not _label_matches(target, label):
+            continue
+        if all(check(target, candidate_arm, execution, progress, observation)[0] for check in checks):
+            return True
+    return False
+
+
+def _closes_hand(action):
+    if not isinstance(action, dict) or action.get("kind") not in ("gripper", "hand"):
+        return False
+    if action["kind"] == "hand" and "closure" in action:
+        return _finite_nonneg(action["closure"]) and action["closure"] > 0.5
+    opening = action.get("opening")
+    return _finite_nonneg(opening) and opening < 0.5
+
+
 def _check_supported(label, exec_map, prog_map, obs_map):
     pg = _mapping(exec_map.get("placement_guard"))
     if pg.get("stable") is False:
@@ -738,6 +775,20 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
             if not ok:
                 failures.append(f"require_independent_lift: {detail}")
 
+    grasp_checks = []
+    if holding_label:
+        grasp_checks.append(_check_holding)
+    if gate.get("require_two_jaw_contact") is True:
+        grasp_checks.append(_check_two_jaw_contact)
+    if gate.get("require_independent_lift") is True:
+        grasp_checks.append(_check_independent_lift)
+    held, observed = _obs_held_map(obs_map)
+    # Unscoped single predicates can still use legacy receipts without arm/object fields.
+    if (len(grasp_checks) > 1 or (observed and grasp_checks)) and not _same_grasp(
+        grasp_checks, holding_label, holding_arm, exec_map, prog_map, obs_map,
+    ):
+        failures.append("grasp: required evidence does not agree on the same arm and object")
+
     if "require_supported" in gate:
         checked.append("require_supported")
         support_label = _nonempty_str(gate.get("require_supported"))
@@ -766,35 +817,30 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
                     if worst > float(limit):
                         failures.append(f"{pred_name}: measured {worst:.6g} exceeds limit {float(limit):.6g}")
 
-    # Every closing arm needs its own evidence before the next motion.
-    if (
-        isinstance(actions, list)
-        and isinstance(next_actions, list)
-        and any(isinstance(a, dict) and a.get("kind") in ("pose", "navigate") for a in next_actions)
-    ):
+    # Empty homing and preshape transitions are allowed. Manipulation needs contact on each closing arm.
+    if (isinstance(actions, list) and isinstance(next_actions, list)
+            and any(isinstance(a, dict) and a.get("kind") not in ("home", "hand", "gripper") for a in next_actions)):
         for action in actions:
-            if not isinstance(action, dict) or action.get("kind") != "gripper":
-                continue
-            opening = action.get("opening")
-            if not isinstance(opening, (int, float)) or isinstance(opening, bool) or float(opening) >= 0.5:
+            if not _closes_hand(action):
                 continue
             arm_name = _nonempty_str(action.get("arm"))
             checked.append("closing_gripper_contact")
-            label = _nonempty_str(action.get("contact_label")) or holding_label
-            held, observed = _obs_held_map(obs_map)
-            if observed and (not _nonempty_str(held.get(arm_name)) or not _label_matches(held.get(arm_name), label)):
+            applies = holding_arm is None or holding_arm == arm_name
+            label = _nonempty_str(action.get("contact_label")) or (holding_label if applies else None)
+            if not arm_name or (observed and (not _nonempty_str(held.get(arm_name))
+                                              or not _label_matches(held[arm_name], label))):
                 confirmed = False
-            elif gate.get("require_two_jaw_contact") is True:
-                confirmed, _ = _check_two_jaw_contact(label, arm_name, exec_map, prog_map, obs_map)
-            elif gate.get("require_independent_lift") is True:
-                confirmed, _ = _check_independent_lift(label, arm_name, exec_map, prog_map, obs_map)
-            elif label or has_holding_arm:
+            elif applies and grasp_checks:
+                confirmed = (not holding_label or not label or label == holding_label) and _same_grasp(
+                    grasp_checks, label, arm_name, exec_map, prog_map, obs_map,
+                )
+            elif label or (applies and has_holding_arm):
                 confirmed, _ = _check_holding(label, arm_name, exec_map, prog_map, obs_map)
             else:
                 confirmed = observed or _arm_has_measured_contact(arm_name, exec_map, prog_map, obs_map)
             if not confirmed:
                 failures.append(
-                    f"closing_gripper_contact: {arm_name or 'gripper'} closed to opening={float(opening):.3g} "
+                    f"closing_gripper_contact: {arm_name or 'gripper'} closed "
                     "with no measured object contact before next motion group"
                 )
 

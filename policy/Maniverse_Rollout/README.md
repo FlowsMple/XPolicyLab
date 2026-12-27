@@ -74,7 +74,7 @@ When `XPolicyLab` is placed outside `wedojo/`, `adapt_xpolicylab.sh` writes `wed
 ## Configuration
 
 Extra `deploy.yml` keys controlling the harness policy server:
-- `provider`: `qwen` | `anthropic_compatible` | `antigravity_cli`
+- Choose `qwen`, `anthropic_compatible`, `antigravity_cli` or `openai_responses_ws` for `provider`. The Responses client accepts a WSS or HTTPS endpoint and reads `OPENAI_API_KEY` by default.
 - `model`, `base_url`, `api_key_env`, `prompt_caching`
 - `agy_bin`, `agy_sandbox`, `agy_effort`, `agy_persistent`, `agy_checkpoint_mode`
 - `memory`, `mock_policy`, `max_ticks`, `max_api_calls`, `wall_seconds`, `request_seconds`, `skills_directory`, `run_root`

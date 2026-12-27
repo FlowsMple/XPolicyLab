@@ -11,8 +11,8 @@ import unittest
 
 from jsonschema import Draft202012Validator
 
-from Maniverse_Rollout.harness import config
-from Maniverse_Rollout.harness.contracts import (
+from XPolicyLab.policy.Maniverse_Rollout.harness import config
+from XPolicyLab.policy.Maniverse_Rollout.harness.contracts import (
     EnvironmentSpec,
     Feedback,
     Observation,
@@ -20,12 +20,12 @@ from Maniverse_Rollout.harness.contracts import (
     StepResult,
     Tool,
 )
-from Maniverse_Rollout.harness.policies.prompts import operating_notes
-from Maniverse_Rollout.harness.runner import Episode, run_episode
-from Maniverse_Rollout.harness.runtime.progress import PhysicalProgress
-from Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
-from Maniverse_Rollout.harness.runtime.skills import load_skills
-from Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
+from XPolicyLab.policy.Maniverse_Rollout.harness.policies.prompts import operating_notes
+from XPolicyLab.policy.Maniverse_Rollout.harness.runner import Episode, run_episode
+from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.progress import PhysicalProgress
+from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
+from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.skills import load_skills
+from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
 
 
 _MOVE_ONEOF_SCHEMA = {
@@ -173,6 +173,54 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
             )
             with self.subTest(arm=arm, tick=tick):
                 self.assertEqual(result["passed"], (arm, tick) == ("left", 20))
+
+    def test_contact_and_lift_must_share_arm_object_and_tick(self):
+        gate = {"require_two_jaw_contact": True, "require_independent_lift": True}
+        for arm, target, tick in (("right", "ball", 20), ("right", "cube", 20), ("left", "ball", 20),
+                                  ("left", "cube", 19), ("left", "cube", 20)):
+            objects = {"cube": {"arms": {"left": {"two_finger_contact": {"status": "confirmed", "native_tick": 20}}}}}
+            arms = objects.setdefault(target, {"arms": {}})["arms"]
+            arms.setdefault(arm, {})["independent_lift"] = {"status": "confirmed", "native_tick": tick}
+            for action in ({"kind": "hand", "closure": 0.9}, {"kind": "gripper", "opening": 0.1}):
+                for following in (None, [{"kind": "pose"}], [{"kind": "articulate"}]):
+                    result = evaluate_deterministic_gate(
+                        gate, {"arrived": True}, {"objects": objects}, {"native_tick": 20},
+                        actions=[{**action, "arm": "left"}], next_actions=following,
+                    )
+                    self.assertEqual(result["passed"], (arm, target, tick) == ("left", "cube", 20), result)
+
+    def test_dual_arm_hold_and_explicit_empty_observation(self):
+        result = evaluate_deterministic_gate(
+            {"require_holding": "ball", "require_holding_arm": "right"}, {"arrived": True}, {},
+            {"held": {"left": "cube", "right": "ball"}},
+            actions=[{"arm": "left", "kind": "gripper", "opening": 0.1}], next_actions=[{"kind": "pose"}],
+        )
+        self.assertTrue(result["passed"], result)
+        for predicate in ("require_two_jaw_contact", "require_independent_lift"):
+            result = evaluate_deterministic_gate(
+                {predicate: True}, {"arrived": True, "contact_fingers": ["a", "b"], "independent_lift_confirmed": True},
+                {}, {"held": {}},
+            )
+            self.assertFalse(result["passed"])
+
+    def test_prefix_deadline_reserves_half_without_rate_estimate(self):
+        deadlines = []
+
+        def replay(env, source, stop_tick, deadline, output):
+            deadlines.append(deadline)
+            raise RejectedAction("no_execution")
+
+        env = _SchemaAndStreakEnv()
+        before = time.monotonic()
+        episode = Episode(env, None, {"max_ticks": 50}, Path("."), before + 10)
+        episode.spec = env.describe([])
+        episode._prev_source_dir = Path(".")
+        episode._prev_trajectory = [{"after_tick": 2}]
+        episode._resume_hooks = {"replay_prefix_live": replay}
+        with self.assertRaises(RejectedAction):
+            episode.dispatch("replay_previous_steps", {"up_to_step": 1}, 1, {}, {})
+        self.assertGreaterEqual(deadlines[0], before + 5)
+        self.assertLessEqual(deadlines[0], time.monotonic() + 5)
 
     def test_actionable_oneof_schema_errors_for_move_and_submit_trajectory(self):
         env = _SchemaAndStreakEnv()
@@ -462,7 +510,7 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertIn("submit_trajectory(candidates=[...])", notes)
 
     def test_recovery_queue_skips_redundant_exhausted_same_tick_route_comparisons(self):
-        from Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
 
         q = RecoveryQueue()
         calls = []
@@ -500,7 +548,7 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertEqual(calls, [("route", 709), ("route", 709), ("route", 720)])
 
     def test_recovery_queue_retires_non_actionable_insufficient_and_unavailable_entries(self):
-        from Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.recovery import RecoveryQueue
 
         q = RecoveryQueue()
         grasp_calls = []
@@ -787,8 +835,8 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
             self.assertIn("propose_hand_grasp hit its planning time budget", notes)
 
     def test_round5_generic_timeout_evidence_nav_cache_and_multigroup_receipt(self):
-        from Maniverse_Rollout.harness.runtime.action_receipt import compact_action_receipt
-        from Maniverse_Rollout.harness.runtime.query_context import CurrentTickQueries, arguments_key, planning_evidence
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.action_receipt import compact_action_receipt
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.query_context import CurrentTickQueries, arguments_key, planning_evidence
 
         # 1. planning_evidence preserves time_budget_exhausted for ALL proposal tools (not only plan_pick_and_place)
         ev = planning_evidence("propose_edge_grasp", {"candidates": [], "time_budget_exhausted": True, "rejections": {"no_ik": 4}})
@@ -1132,7 +1180,7 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
 
         # 4. joints_outside_assembly_tolerance inside propose_edge_grasp search.examples triggers carry guard note
         #    and CurrentTickQueries.planning_receipt preserves it when candidates is empty
-        from Maniverse_Rollout.harness.runtime.query_context import CurrentTickQueries
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.query_context import CurrentTickQueries
         qc = CurrentTickQueries()
         receipt = qc.planning_receipt(
             "r1",
@@ -1380,7 +1428,7 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertEqual(q2_calls, [354, 420])
 
     def test_round22_prefix_replay_preserves_late_clean_subgoals_hint(self):
-        from Maniverse_Rollout.harness.policies.prompts import prepare_decision_inputs
+        from XPolicyLab.policy.Maniverse_Rollout.harness.policies.prompts import prepare_decision_inputs
         replay_tool = Tool("replay_previous_steps", "Replay", {"type": "object", "properties": {"up_to_step": {"type": "integer"}}})
         move_tool = Tool("move", "Move", {"type": "object", "properties": {"kind": {"enum": ["pose", "pick"]}}})
         prepared = prepare_decision_inputs(
