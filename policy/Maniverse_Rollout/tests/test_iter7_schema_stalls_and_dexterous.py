@@ -1685,6 +1685,86 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
             "REPLAN",
         )
 
+    def test_unlabelled_negative_receipts_contradict_holding_and_nested_arms_equally(self):
+        prog = {
+            "objects": {
+                "cube": {
+                    "arms": {
+                        "left": {
+                            "two_finger_contact": {"status": "confirmed", "native_tick": 40},
+                            "independent_lift": {"status": "confirmed", "native_tick": 40},
+                        }
+                    }
+                }
+            }
+        }
+        obs_no_held = {"native_tick": 40}
+        # Real compliant_hand_close receipt omits 'label' and reports is_grasp_contact=False.
+        hand_fail = {
+            "arm": "left",
+            "preshape": "power_wrap",
+            "target_closure": 0.92,
+            "applied_ticks": 40,
+            "loaded_fingers": [],
+            "is_grasp_contact": False,
+        }
+        for gate in (
+            {"require_arrived": True, "require_two_jaw_contact": True},
+            {"require_arrived": True, "require_holding": "cube", "require_two_jaw_contact": True},
+            {"require_arrived": True, "require_holding": "cube", "require_holding_arm": "left", "require_two_jaw_contact": True},
+        ):
+            with self.subTest(hand_fail_gate=gate):
+                res = evaluate_deterministic_gate(gate, hand_fail, prog, obs_no_held)
+                self.assertEqual(res["decision"], "REPLAN")
+        res_close = evaluate_deterministic_gate(
+            {"require_arrived": True},
+            hand_fail,
+            prog,
+            obs_no_held,
+            actions=[{"kind": "hand", "arm": "left", "preshape": "power_wrap", "contact_label": "cube"}],
+            next_actions=[{"kind": "pose", "arm": "left"}],
+        )
+        self.assertEqual(res_close["decision"], "REPLAN")
+
+        # Equivalent flat and per-arm released=True receipts must agree across hold, contact, and lift gates.
+        flat_rel = {"arm": "left", "arrived": True, "released": True}
+        arms_rel = {"arms": {"left": {"arrived": True, "released": True}}}
+        for gate in (
+            {"require_arrived": True, "require_holding": "cube", "require_holding_arm": "left"},
+            {"require_arrived": True, "require_holding": "cube", "require_two_jaw_contact": True},
+            {"require_arrived": True, "require_two_jaw_contact": True},
+            {"require_arrived": True, "require_holding": "cube", "require_holding_arm": "left", "require_independent_lift": True},
+        ):
+            with self.subTest(released_gate=gate):
+                self.assertEqual(evaluate_deterministic_gate(gate, flat_rel, prog, obs_no_held)["decision"], "REPLAN")
+                self.assertEqual(evaluate_deterministic_gate(gate, arms_rel, prog, obs_no_held)["decision"], "REPLAN")
+
+        # Bimanual: right arm unlabelled failure does not falsely contradict left holding cube when obs.held binds right elsewhere.
+        bimanual_obs = {"native_tick": 40, "active_contacts_summary": {"held": {"left": "cube", "right": "ball"}}}
+        right_fail = {"arms": {"right": {"arrived": True, "is_grasp_contact": False, "loaded_fingers": []}}, "arrived": True}
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_arrived": True, "require_holding": "cube", "require_holding_arm": "left"},
+                right_fail,
+                prog,
+                bimanual_obs,
+            )["decision"],
+            "CONTINUE",
+        )
+
+        # Always-open preshapes stay open regardless of closure scalar in compile_hand_target.
+        for preshape in ("open", "relaxed_open", "flat_palm"):
+            with self.subTest(open_preshape=preshape):
+                res_open = evaluate_deterministic_gate(
+                    {"require_arrived": True},
+                    {"arm": "left", "applied_ticks": 20},
+                    {},
+                    {"native_tick": 20, "active_contacts_summary": {"held": {}}},
+                    actions=[{"kind": "hand", "arm": "left", "preshape": preshape, "closure": 0.9}],
+                    next_actions=[{"kind": "pose", "arm": "left"}],
+                )
+                self.assertEqual(res_open["decision"], "CONTINUE")
+
     def test_agents_md_matches_wedojo_copy(self):
         xpl_agents = Path(__file__).resolve().parents[1] / "AGENTS.md"
         wedojo_agents = Path(__file__).resolve().parents[4] / "src" / "Maniverse_Rollout" / "AGENTS.md"
