@@ -662,29 +662,34 @@ _NON_CLOSING_HAND_PRESHAPES = frozenset({
 _HAND_FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 
 
-def _closes_hand(action, execution):
-    if not isinstance(action, dict) or action.get("kind") not in ("gripper", "hand"):
-        return False
+def _default_finger_closes(action, execution):
+    # The adapter rounds target_closure in receipts. Compare explicit commands at full precision.
+    closure = action.get("closure")
+    if _finite_nonneg(closure):
+        return closure > 0.5
     opening = action.get("opening")
-    if action["kind"] == "gripper":
-        return _finite_nonneg(opening) and opening < 0.5
+    if _finite_nonneg(opening):
+        return opening < 0.5
 
-    # The adapter resolves implicit preshapes before execution. Only use this arm's receipt.
+    # For implicit targets, only use this arm's resolved closure.
     arm = action.get("arm")
     receipt = _mapping(_mapping(execution.get("arms")).get(arm))
     if not receipt and arm and execution.get("arm") == arm:
         receipt = execution
     closure = receipt.get("target_closure")
-    if not _finite_nonneg(closure):
-        closure = action.get("closure")
     if _finite_nonneg(closure):
-        closing = closure > 0.5
-    elif _finite_nonneg(opening):
-        closing = opening < 0.5
-    else:
-        preshape = _nonempty_str(action.get("preshape"))
-        key = preshape.strip().lower().replace("-", "_").replace(" ", "_") if preshape else ""
-        closing = bool(key) and key not in _NON_CLOSING_HAND_PRESHAPES
+        return closure > 0.5
+    preshape = _nonempty_str(action.get("preshape"))
+    key = preshape.strip().lower().replace("-", "_").replace(" ", "_") if preshape else ""
+    return bool(key) and key not in _NON_CLOSING_HAND_PRESHAPES
+
+
+def _closes_hand(action, execution):
+    if not isinstance(action, dict) or action.get("kind") not in ("gripper", "hand"):
+        return False
+    closing = _default_finger_closes(action, execution)
+    if not action.get("fingers"):
+        return closing
 
     # Per-finger targets override the global value, even for an explicitly open hand.
     overrides = {str(k).strip().lower(): v for k, v in _mapping(action.get("fingers")).items()}

@@ -1467,6 +1467,54 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
                 )
                 self.assertEqual(result["decision"], decision)
 
+    def test_hand_and_gripper_apply_the_same_finger_overrides_before_motion(self):
+        fingers = ("thumb", "index", "middle", "ring", "pinky")
+        cases = (
+            (0.9, dict.fromkeys(fingers, 0.75), "REPLAN"),
+            (0.1, dict.fromkeys(fingers, 0.1), "CONTINUE"),
+            (0.9, {"thumb": 0.8}, "REPLAN"),
+            (0.1, {"thumb": 0.1}, "REPLAN"),
+            (0.9, None, "CONTINUE"),
+            (0.1, None, "REPLAN"),
+        )
+        for opening, overrides, expected in cases:
+            for kind in ("hand", "gripper"):
+                with self.subTest(kind=kind, opening=opening, overrides=overrides):
+                    action = {"arm": "left", "kind": kind, "opening": opening}
+                    if overrides is not None:
+                        action.update(preshape="power_wrap", fingers=overrides)
+                    result = evaluate_deterministic_gate(
+                        {"require_arrived": True}, {"planned_ticks": 40, "applied_ticks": 40},
+                        {}, {"native_tick": 40, "active_contacts_summary": {"held": {}}},
+                        actions=[action], next_actions=[{"kind": "pose", "arm": "left"}],
+                    )
+                    self.assertEqual(result["decision"], expected)
+                    if expected == "REPLAN":
+                        self.assertIn("closing_gripper_contact", result["reason"])
+
+    def test_explicit_hand_targets_keep_precision_when_receipt_rounds_to_half(self):
+        # All six targets produce the same four-decimal target_closure in the receipt.
+        cases = (
+            ({"closure": 0.49999}, "CONTINUE"),
+            ({"closure": 0.5}, "CONTINUE"),
+            ({"closure": 0.50001}, "REPLAN"),
+            ({"opening": 0.50001}, "CONTINUE"),
+            ({"opening": 0.5}, "CONTINUE"),
+            ({"opening": 0.49999}, "REPLAN"),
+        )
+        receipt = {"arm": "left", "applied_ticks": 40, "target_closure": 0.5, "is_grasp_contact": False}
+        for command, expected in cases:
+            with self.subTest(command=command):
+                result = evaluate_deterministic_gate(
+                    {"require_arrived": True}, receipt,
+                    {}, {"native_tick": 40, "active_contacts_summary": {"held": {}}},
+                    actions=[{"kind": "hand", "arm": "left", "contact_label": "cube", **command}],
+                    next_actions=[{"kind": "pose", "arm": "left"}],
+                )
+                self.assertEqual(result["decision"], expected)
+                if expected == "REPLAN":
+                    self.assertIn("closing_gripper_contact", result["reason"])
+
     def test_hand_gate_uses_only_the_closing_arms_receipt(self):
         action = {"kind": "hand", "arm": "left", "fingers": {"thumb": 0.1}}
         for arm, expected in (("left", "REPLAN"), ("right", "CONTINUE")):
