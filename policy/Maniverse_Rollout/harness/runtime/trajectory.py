@@ -265,6 +265,15 @@ def _label_matches(observed_label, label_filter):
     return observed_label == label_filter
 
 
+def _receipt_label_matches(receipt_label, label_filter, arm_name, obs_map):
+    if _label_matches(receipt_label, label_filter):
+        return True
+    if _nonempty_str(receipt_label) is not None or label_filter is None or not _nonempty_str(arm_name):
+        return False
+    obs_held, has_obs_held = _obs_held_map(obs_map)
+    return has_obs_held and obs_held.get(arm_name) == label_filter
+
+
 def _confirmed_now(fact, obs_map):
     tick = obs_map.get("native_tick")
     return fact.get("status") == "confirmed" and (tick is None or fact.get("native_tick") == tick)
@@ -299,18 +308,18 @@ def _check_holding(label, arm_filter, exec_map, prog_map, obs_map):
             if label not in obs_held.values():
                 return False, f"observation held does not confirm holding {label!r}"
 
-    if _label_matches(exec_map.get("label"), label) and _receipt_two_jaw_state(exec_map) is False:
+    if _receipt_label_matches(exec_map.get("label"), label, exec_arm, obs_map) and _receipt_two_jaw_state(exec_map) is False:
         mark_contradicted(exec_arm)
     cc = _mapping(exec_map.get("contact_close"))
     cc_arm = _nonempty_str(cc.get("arm"))
-    if cc and _label_matches(cc.get("label"), label) and _receipt_two_jaw_state(cc) is False:
+    if cc and _receipt_label_matches(cc.get("label"), label, cc_arm, obs_map) and _receipt_two_jaw_state(cc) is False:
         mark_contradicted(cc_arm)
     exec_arms = _mapping(exec_map.get("arms"))
     for arm_name, sub in exec_arms.items():
         if not isinstance(sub, dict):
             continue
         sub_label = sub.get("label") or exec_map.get("label")
-        if _label_matches(sub_label, label) and _receipt_two_jaw_state(sub) is False:
+        if _receipt_label_matches(sub_label, label, arm_name, obs_map) and _receipt_two_jaw_state(sub) is False:
             mark_contradicted(arm_name)
 
     objects = _mapping(prog_map.get("objects"))
@@ -355,13 +364,13 @@ def _check_holding(label, arm_filter, exec_map, prog_map, obs_map):
             if _confirmed_now(contact, obs_map) or (_confirmed_now(lift, obs_map) and contact.get("status") != "absent"):
                 return True, None
 
-    if (_label_matches(exec_map.get("label"), label)
+    if (_receipt_label_matches(exec_map.get("label"), label, exec_arm, obs_map)
             and _arm_matches(exec_arm, arm_filter)
             and exec_arm not in contradicted_arms
             and not prog_contradicts_pair(label or _nonempty_str(exec_map.get("label")), exec_arm)):
         if _receipt_two_jaw_state(exec_map) is True or exec_map.get("independent_lift_confirmed") is True:
             return True, None
-    if (cc and _label_matches(cc.get("label"), label)
+    if (cc and _receipt_label_matches(cc.get("label"), label, cc_arm, obs_map)
             and _arm_matches(cc_arm, arm_filter)
             and cc_arm not in contradicted_arms
             and not prog_contradicts_pair(label or _nonempty_str(cc.get("label")), cc_arm)):
@@ -371,13 +380,15 @@ def _check_holding(label, arm_filter, exec_map, prog_map, obs_map):
         if not isinstance(sub, dict) or not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms:
             continue
         sub_label = sub.get("label") or exec_map.get("label")
-        if _label_matches(sub_label, label) and not prog_contradicts_pair(label or _nonempty_str(sub_label), arm_name):
+        if (_receipt_label_matches(sub_label, label, arm_name, obs_map)
+                and not prog_contradicts_pair(label or _nonempty_str(sub_label), arm_name)):
             if _receipt_two_jaw_state(sub) is True or sub.get("independent_lift_confirmed") is True:
                 return True, None
     tls = _mapping(exec_map.get("transfer_load_sample"))
-    if _label_matches(exec_map.get("label"), label) and isinstance(tls.get("arms"), dict):
+    if isinstance(tls.get("arms"), dict):
         for arm_name, flist in tls["arms"].items():
-            if (not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms
+            if (not _receipt_label_matches(exec_map.get("label"), label, arm_name, obs_map)
+                    or not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms
                     or prog_contradicts_pair(label or _nonempty_str(exec_map.get("label")), arm_name)):
                 continue
             names = _distinct_names(flist)
@@ -408,18 +419,18 @@ def _check_two_jaw_contact(label_filter, arm_filter, exec_map, prog_map, obs_map
             contradicted_all = True
 
     exec_arm = _nonempty_str(exec_map.get("arm"))
-    if _label_matches(exec_map.get("label"), label_filter) and _receipt_two_jaw_state(exec_map) is False:
+    if _receipt_label_matches(exec_map.get("label"), label_filter, exec_arm, obs_map) and _receipt_two_jaw_state(exec_map) is False:
         mark_contradicted(exec_arm)
     cc = _mapping(exec_map.get("contact_close"))
     cc_arm = _nonempty_str(cc.get("arm"))
-    if cc and _label_matches(cc.get("label"), label_filter) and _receipt_two_jaw_state(cc) is False:
+    if cc and _receipt_label_matches(cc.get("label"), label_filter, cc_arm, obs_map) and _receipt_two_jaw_state(cc) is False:
         mark_contradicted(cc_arm)
     exec_arms = _mapping(exec_map.get("arms"))
     for arm_name, sub in exec_arms.items():
         if not isinstance(sub, dict):
             continue
         sub_label = sub.get("label") or exec_map.get("label")
-        if _label_matches(sub_label, label_filter) and _receipt_two_jaw_state(sub) is False:
+        if _receipt_label_matches(sub_label, label_filter, arm_name, obs_map) and _receipt_two_jaw_state(sub) is False:
             mark_contradicted(arm_name)
 
     objects = _mapping(prog_map.get("objects"))
@@ -440,13 +451,13 @@ def _check_two_jaw_contact(label_filter, arm_filter, exec_map, prog_map, obs_map
     if arm_filter is not None and arm_filter in contradicted_arms:
         return False, f"arm {arm_filter!r} two-jaw contact missing or absent"
 
-    if (_label_matches(exec_map.get("label"), label_filter)
+    if (_receipt_label_matches(exec_map.get("label"), label_filter, exec_arm, obs_map)
             and _arm_matches(exec_arm, arm_filter)
             and exec_arm not in contradicted_arms
             and not prog_absent_pair(label_filter or _nonempty_str(exec_map.get("label")), exec_arm)
             and _receipt_two_jaw_state(exec_map) is True):
         return True, None
-    if (cc and _label_matches(cc.get("label"), label_filter)
+    if (cc and _receipt_label_matches(cc.get("label"), label_filter, cc_arm, obs_map)
             and _arm_matches(cc_arm, arm_filter)
             and cc_arm not in contradicted_arms
             and not prog_absent_pair(label_filter or _nonempty_str(cc.get("label")), cc_arm)
@@ -456,14 +467,15 @@ def _check_two_jaw_contact(label_filter, arm_filter, exec_map, prog_map, obs_map
         if not isinstance(sub, dict) or not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms:
             continue
         sub_label = sub.get("label") or exec_map.get("label")
-        if (_label_matches(sub_label, label_filter)
+        if (_receipt_label_matches(sub_label, label_filter, arm_name, obs_map)
                 and not prog_absent_pair(label_filter or _nonempty_str(sub_label), arm_name)
                 and _receipt_two_jaw_state(sub) is True):
             return True, None
     tls = _mapping(exec_map.get("transfer_load_sample"))
-    if _label_matches(exec_map.get("label"), label_filter) and isinstance(tls.get("arms"), dict):
+    if isinstance(tls.get("arms"), dict):
         for arm_name, flist in tls["arms"].items():
-            if (not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms
+            if (not _receipt_label_matches(exec_map.get("label"), label_filter, arm_name, obs_map)
+                    or not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms
                     or prog_absent_pair(label_filter or _nonempty_str(exec_map.get("label")), arm_name)):
                 continue
             names = _distinct_names(flist)
@@ -513,7 +525,7 @@ def _check_independent_lift(label_filter, arm_filter, exec_map, prog_map, obs_ma
         if not isinstance(sub, dict):
             continue
         sub_label = sub.get("label") or exec_map.get("label")
-        if _label_matches(sub_label, label_filter) and (
+        if _receipt_label_matches(sub_label, label_filter, arm_name, obs_map) and (
             sub.get("independent_lift_confirmed") is False
             or sub.get("released") is True
             or sub.get("detached") is True
@@ -538,7 +550,7 @@ def _check_independent_lift(label_filter, arm_filter, exec_map, prog_map, obs_ma
     if arm_filter is not None and arm_filter in contradicted_arms:
         return False, f"arm {arm_filter!r} independent_lift absent or contradicted"
 
-    if (_label_matches(exec_map.get("label"), label_filter)
+    if (_receipt_label_matches(exec_map.get("label"), label_filter, exec_arm, obs_map)
             and _arm_matches(exec_arm, arm_filter)
             and exec_arm not in contradicted_arms
             and not prog_absent_pair(label_filter or _nonempty_str(exec_map.get("label")), exec_arm)
@@ -548,7 +560,7 @@ def _check_independent_lift(label_filter, arm_filter, exec_map, prog_map, obs_ma
         if not isinstance(sub, dict) or not _arm_matches(arm_name, arm_filter) or arm_name in contradicted_arms:
             continue
         sub_label = sub.get("label") or exec_map.get("label")
-        if (_label_matches(sub_label, label_filter)
+        if (_receipt_label_matches(sub_label, label_filter, arm_name, obs_map)
                 and not prog_absent_pair(label_filter or _nonempty_str(sub_label), arm_name)
                 and sub.get("independent_lift_confirmed") is True):
             return True, None
@@ -589,6 +601,28 @@ def _grasp_pairs(execution, progress, observation):
         yield arm, execution.get("label")
 
 
+def _execution_has_labels(execution):
+    if _nonempty_str(execution.get("label")) or _nonempty_str(_mapping(execution.get("contact_close")).get("label")):
+        return True
+    return any(
+        isinstance(sub, dict) and _nonempty_str(sub.get("label"))
+        for sub in _mapping(execution.get("arms")).values()
+    )
+
+
+def _execution_arms(execution):
+    arms = []
+    for candidate in (execution.get("arm"), _mapping(execution.get("contact_close")).get("arm")):
+        arm_name = _nonempty_str(candidate)
+        if arm_name and arm_name not in arms:
+            arms.append(arm_name)
+    for mapping in (_mapping(execution.get("arms")), _mapping(_mapping(execution.get("transfer_load_sample")).get("arms"))):
+        for arm_name in mapping:
+            if _nonempty_str(arm_name) and arm_name not in arms:
+                arms.append(arm_name)
+    return arms
+
+
 def _same_grasp(checks, label, arm, execution, progress, observation):
     for candidate_arm, target in _grasp_pairs(execution, progress, observation):
         if not _nonempty_str(candidate_arm) or not _nonempty_str(target):
@@ -597,16 +631,52 @@ def _same_grasp(checks, label, arm, execution, progress, observation):
             continue
         if all(check(target, candidate_arm, execution, progress, observation)[0] for check in checks):
             return True
+    _, observed = _obs_held_map(observation)
+    if label is None and not observed and not _execution_has_labels(execution):
+        exec_arms = _execution_arms(execution)
+        if exec_arms:
+            for candidate_arm in exec_arms:
+                if _arm_matches(candidate_arm, arm) and all(
+                    check(None, candidate_arm, execution, {}, observation)[0] for check in checks
+                ):
+                    return True
+        elif arm is None and all(check(None, None, execution, {}, observation)[0] for check in checks):
+            return True
     return False
+
+
+_NON_CLOSING_HAND_PRESHAPES = frozenset({
+    "open",
+    "relaxed",
+    "relaxed_open",
+    "flat",
+    "palm",
+    "flat_palm",
+    "fingertip",
+    "point",
+    "poke",
+    "push_point",
+})
 
 
 def _closes_hand(action):
     if not isinstance(action, dict) or action.get("kind") not in ("gripper", "hand"):
         return False
-    if action["kind"] == "hand" and "closure" in action:
-        return _finite_nonneg(action["closure"]) and action["closure"] > 0.5
+    if action["kind"] == "hand" and _finite_nonneg(action.get("closure")):
+        return action["closure"] > 0.5
     opening = action.get("opening")
-    return _finite_nonneg(opening) and opening < 0.5
+    if _finite_nonneg(opening):
+        return opening < 0.5
+    if action["kind"] != "hand":
+        return False
+    fingers = action.get("fingers")
+    if isinstance(fingers, dict) and any(_finite_nonneg(v) and v > 0.5 for v in fingers.values()):
+        return True
+    preshape = _nonempty_str(action.get("preshape"))
+    if preshape:
+        key = preshape.strip().lower().replace("-", "_").replace(" ", "_")
+        return key not in _NON_CLOSING_HAND_PRESHAPES
+    return False
 
 
 def _check_supported(label, exec_map, prog_map, obs_map):
@@ -825,8 +895,11 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
                 continue
             arm_name = _nonempty_str(action.get("arm"))
             checked.append("closing_gripper_contact")
-            applies = holding_arm is None or holding_arm == arm_name
-            label = _nonempty_str(action.get("contact_label")) or (holding_label if applies else None)
+            action_label = _nonempty_str(action.get("contact_label"))
+            applies = holding_arm == arm_name or (
+                holding_arm is None and (not action_label or not holding_label or action_label == holding_label)
+            )
+            label = action_label or (holding_label if applies else None)
             if not arm_name or (observed and (not _nonempty_str(held.get(arm_name))
                                               or not _label_matches(held[arm_name], label))):
                 confirmed = False
@@ -837,7 +910,11 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
             elif label or (applies and has_holding_arm):
                 confirmed, _ = _check_holding(label, arm_name, exec_map, prog_map, obs_map)
             else:
-                confirmed = observed or _arm_has_measured_contact(arm_name, exec_map, prog_map, obs_map)
+                confirmed = (
+                    _check_holding(held[arm_name], arm_name, exec_map, prog_map, obs_map)[0]
+                    if observed
+                    else _arm_has_measured_contact(arm_name, exec_map, prog_map, obs_map)
+                )
             if not confirmed:
                 failures.append(
                     f"closing_gripper_contact: {arm_name or 'gripper'} closed "

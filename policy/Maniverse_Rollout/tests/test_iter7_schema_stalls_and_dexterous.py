@@ -1446,6 +1446,173 @@ class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
         self.assertNotIn("prefer replaying up to the latest", notes)
         self.assertIn("rewinding past already-recovered early events", notes)
 
+    def test_round27_trajectory_gate_hand_close_unlabelled_receipts_bimanual_and_contradictions(self):
+        from XPolicyLab.policy.Maniverse_Rollout.harness.runtime.trajectory import evaluate_deterministic_gate
+
+        next_pose = [{"kind": "pose", "arm": "left"}]
+
+        # R27-10a: preshape-only, fingers-only, and closure=None+opening<0.5 are closing actions;
+        # open/relaxed_open/flat_palm/point preshapes and low-closure fingers are non-closing.
+        for closing_action in (
+            {"kind": "hand", "arm": "left", "preshape": "power_wrap", "contact_label": "cube"},
+            {"kind": "hand", "arm": "left", "fingers": {"thumb": 0.9, "index": 0.85}, "contact_label": "cube"},
+            {"kind": "hand", "arm": "left", "closure": None, "opening": 0.1, "contact_label": "cube"},
+        ):
+            res = evaluate_deterministic_gate(
+                {"require_arrived": True},
+                {"arrived": True},
+                {},
+                {"active_contacts_summary": {"held": {}}},
+                actions=[closing_action],
+                next_actions=next_pose,
+            )
+            self.assertEqual(res["decision"], "REPLAN", f"closing action must fail without contact: {closing_action}")
+
+        for non_closing_action in (
+            {"kind": "hand", "arm": "left", "preshape": "open"},
+            {"kind": "hand", "arm": "left", "preshape": "relaxed_open"},
+            {"kind": "hand", "arm": "left", "preshape": "flat_palm"},
+            {"kind": "hand", "arm": "left", "preshape": "point"},
+            {"kind": "hand", "arm": "left", "preshape": "power_wrap", "closure": 0.0},
+            {"kind": "hand", "arm": "left", "fingers": {"thumb": 0.1}},
+        ):
+            res = evaluate_deterministic_gate(
+                {"require_arrived": True},
+                {"arrived": True},
+                {},
+                {"active_contacts_summary": {"held": {}}},
+                actions=[non_closing_action],
+                next_actions=next_pose,
+            )
+            self.assertEqual(res["decision"], "CONTINUE", f"non-closing action should pass: {non_closing_action}")
+
+        # R27-10b Case A: live obs.held binds (arm, label) when execution receipt omits 'label'.
+        obs_held_left = {"active_contacts_summary": {"held": {"left": "cube"}}}
+        unlabelled_contact = {"arrived": True, "arm": "left", "contact_fingers": ["link7", "link8"]}
+        self.assertEqual(
+            evaluate_deterministic_gate({"require_two_jaw_contact": True}, unlabelled_contact, {}, obs_held_left)["decision"],
+            "CONTINUE",
+        )
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_holding": "cube", "require_two_jaw_contact": True},
+                unlabelled_contact,
+                {},
+                obs_held_left,
+            )["decision"],
+            "CONTINUE",
+        )
+        # Wrong arm / wrong held object still fails closed.
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_holding": "cube", "require_two_jaw_contact": True},
+                {"arrived": True, "arm": "right", "contact_fingers": ["link7", "link8"]},
+                {},
+                {"active_contacts_summary": {"held": {"left": "cube", "right": "ball"}}},
+            )["decision"],
+            "REPLAN",
+        )
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_two_jaw_contact": True},
+                unlabelled_contact,
+                {},
+                {"active_contacts_summary": {"held": {}}},
+            )["decision"],
+            "REPLAN",
+        )
+
+        # R27-10b Case B: unlabelled atomic execution receipt satisfies dual predicates on same arm without obs.held,
+        # while cross-arm split still fails closed.
+        unlabelled_dual = {
+            "arrived": True,
+            "arm": "left",
+            "contact_fingers": ["link7", "link8"],
+            "independent_lift_confirmed": True,
+        }
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_two_jaw_contact": True, "require_independent_lift": True},
+                unlabelled_dual,
+                {},
+                {},
+            )["decision"],
+            "CONTINUE",
+        )
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_two_jaw_contact": True, "require_independent_lift": True},
+                {
+                    "arrived": True,
+                    "arm": "left",
+                    "contact_fingers": ["link7", "link8"],
+                    "arms": {"right": {"independent_lift_confirmed": True}},
+                },
+                {},
+                {},
+            )["decision"],
+            "REPLAN",
+        )
+
+        # R27-10c: bimanual hold on right ('cube') + closing left on 'ball' without require_holding_arm passes.
+        bimanual_obs = {"active_contacts_summary": {"held": {"right": "cube", "left": "ball"}}}
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_holding": "cube"},
+                {"arrived": True},
+                {},
+                bimanual_obs,
+                actions=[{"kind": "gripper", "arm": "left", "opening": 0.1, "contact_label": "ball"}],
+                next_actions=next_pose,
+            )["decision"],
+            "CONTINUE",
+        )
+        # Explicit require_holding_arm='left' + contact_label='ball' != require_holding='cube' still fails closed.
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_holding": "cube", "require_holding_arm": "left"},
+                {"arrived": True},
+                {},
+                bimanual_obs,
+                actions=[{"kind": "gripper", "arm": "left", "opening": 0.1, "contact_label": "ball"}],
+                next_actions=next_pose,
+            )["decision"],
+            "REPLAN",
+        )
+
+        # R27-10d: observed=True closing arm still checks execution release and progress absence contradictions.
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_arrived": True},
+                {"arrived": True, "arm": "left", "released": True},
+                {},
+                obs_held_left,
+                actions=[{"kind": "gripper", "arm": "left", "opening": 0.1}],
+                next_actions=next_pose,
+            )["decision"],
+            "REPLAN",
+        )
+        self.assertEqual(
+            evaluate_deterministic_gate(
+                {"require_arrived": True},
+                {"arrived": True},
+                {"objects": {"cube": {"arms": {"left": {"two_finger_contact": {"status": "absent"}}}}}},
+                obs_held_left,
+                actions=[{"kind": "gripper", "arm": "left", "opening": 0.1}],
+                next_actions=next_pose,
+            )["decision"],
+            "REPLAN",
+        )
+
+    def test_agents_md_matches_wedojo_copy(self):
+        xpl_agents = Path(__file__).resolve().parents[1] / "AGENTS.md"
+        wedojo_agents = Path(__file__).resolve().parents[4] / "src" / "Maniverse_Rollout" / "AGENTS.md"
+        if wedojo_agents.is_file():
+            self.assertEqual(
+                xpl_agents.read_text(encoding="utf-8"),
+                wedojo_agents.read_text(encoding="utf-8"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
