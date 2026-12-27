@@ -561,8 +561,10 @@ class Episode:
                                "estimated_seconds": estimate, "remaining_seconds": remaining}
         try:
             res = replay_fn(self.env, self._prev_source_dir, stop_tick, self.deadline, self.output)
-        except Exception as error:
-            raise RejectedAction("replay_previous_steps_failed", detail=str(error)[:400]) from error
+        except RejectedAction:
+            raise  # The adapter guarantees no simulation step was attempted.
+        except Exception as error:  # noqa: BLE001 - an adapter failure can leave physical progress unknown
+            res = {"prefix_verification": {"status": "failed", "reason": str(error)[:400]}}
         applied_ticks = int(res.get("applied_ticks") or 0)
         self.ticks = applied_ticks
         self.actions += sum(item["after_tick"] <= applied_ticks for item in self._prev_trajectory[:up_to_step])

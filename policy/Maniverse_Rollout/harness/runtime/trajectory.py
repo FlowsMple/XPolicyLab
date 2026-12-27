@@ -265,6 +265,11 @@ def _label_matches(observed_label, label_filter):
     return observed_label == label_filter
 
 
+def _confirmed_now(fact, obs_map):
+    tick = obs_map.get("native_tick")
+    return fact.get("status") == "confirmed" and (tick is None or fact.get("native_tick") == tick)
+
+
 def _check_holding(label, arm_filter, exec_map, prog_map, obs_map):
     contradicted_arms = set()
     contradicted_all = False
@@ -345,9 +350,9 @@ def _check_holding(label, arm_filter, exec_map, prog_map, obs_map):
         for arm_name, grip in target_arms:
             if arm_name in contradicted_arms or prog_contradicts_pair(obj_name, arm_name):
                 continue
-            tfc_status = _mapping(grip.get("two_finger_contact")).get("status")
-            lift_status = _mapping(grip.get("independent_lift")).get("status")
-            if tfc_status == "confirmed" or (lift_status == "confirmed" and tfc_status != "absent"):
+            contact = _mapping(grip.get("two_finger_contact"))
+            lift = _mapping(grip.get("independent_lift"))
+            if _confirmed_now(contact, obs_map) or (_confirmed_now(lift, obs_map) and contact.get("status") != "absent"):
                 return True, None
 
     if (_label_matches(exec_map.get("label"), label)
@@ -391,7 +396,7 @@ def _check_holding(label, arm_filter, exec_map, prog_map, obs_map):
     return False, f"missing confirmed hold evidence for {target_desc}{arm_desc}"
 
 
-def _check_two_jaw_contact(label_filter, arm_filter, exec_map, prog_map):
+def _check_two_jaw_contact(label_filter, arm_filter, exec_map, prog_map, obs_map):
     contradicted_arms = set()
     contradicted_all = False
 
@@ -479,12 +484,12 @@ def _check_two_jaw_contact(label_filter, arm_filter, exec_map, prog_map):
         for arm_name, grip in target_arms:
             if arm_name in contradicted_arms:
                 continue
-            if _mapping(grip.get("two_finger_contact")).get("status") == "confirmed":
+            if _confirmed_now(_mapping(grip.get("two_finger_contact")), obs_map):
                 return True, None
     return False, "missing confirmed two-jaw contact evidence"
 
 
-def _check_independent_lift(label_filter, arm_filter, exec_map, prog_map):
+def _check_independent_lift(label_filter, arm_filter, exec_map, prog_map, obs_map):
     contradicted_arms = set()
     contradicted_all = False
 
@@ -562,7 +567,7 @@ def _check_independent_lift(label_filter, arm_filter, exec_map, prog_map):
         for arm_name, grip in target_arms:
             if arm_name in contradicted_arms:
                 continue
-            if _mapping(grip.get("independent_lift")).get("status") == "confirmed":
+            if _confirmed_now(_mapping(grip.get("independent_lift")), obs_map):
                 return True, None
     return False, "missing confirmed independent lift evidence"
 
@@ -638,7 +643,7 @@ def _extract_error_values(exec_map, field):
 
 def _arm_has_measured_contact(arm, exec_map, prog_map, obs_map) -> bool:
     """Return True when execution, progress, or live observation confirms physical object contact on ``arm``."""
-    if exec_map.get("contact_confirmed") is True:
+    if exec_map.get("contact_confirmed") is True and _arm_matches(exec_map.get("arm"), arm):
         return True
     obs_contacts = exec_map.get("observed_contacts")
     if isinstance(obs_contacts, list):
@@ -646,18 +651,13 @@ def _arm_has_measured_contact(arm, exec_map, prog_map, obs_map) -> bool:
             if isinstance(row, dict) and (arm is None or row.get("arm") == arm):
                 return True
     summary = _mapping(obs_map.get("active_contacts_summary"))
-    held = _mapping(summary.get("held"))
-    if arm is not None and _nonempty_str(held.get(arm)):
-        return True
     arm_contacts = _mapping(summary.get("arm_contacts"))
     if arm is not None and isinstance(arm_contacts.get(arm), list) and len(arm_contacts[arm]) > 0:
         return True
     for obj in _mapping(prog_map.get("objects")).values():
         arm_state = _mapping(_mapping(obj).get("arms")).get(arm) if arm is not None else None
-        if isinstance(arm_state, dict):
-            tfc = _mapping(arm_state.get("two_finger_contact")).get("status")
-            if tfc == "confirmed":
-                return True
+        if _confirmed_now(_mapping(_mapping(arm_state).get("two_finger_contact")), obs_map):
+            return True
     return False
 
 
@@ -724,7 +724,7 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
     elif gate.get("require_two_jaw_contact") is True:
         checked.append("require_two_jaw_contact")
         if not has_holding_arm or holding_arm is not None:
-            ok, detail = _check_two_jaw_contact(holding_label, holding_arm, exec_map, prog_map)
+            ok, detail = _check_two_jaw_contact(holding_label, holding_arm, exec_map, prog_map, obs_map)
             if not ok:
                 failures.append(f"require_two_jaw_contact: {detail}")
 
@@ -734,7 +734,7 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
     elif gate.get("require_independent_lift") is True:
         checked.append("require_independent_lift")
         if not has_holding_arm or holding_arm is not None:
-            ok, detail = _check_independent_lift(holding_label, holding_arm, exec_map, prog_map)
+            ok, detail = _check_independent_lift(holding_label, holding_arm, exec_map, prog_map, obs_map)
             if not ok:
                 failures.append(f"require_independent_lift: {detail}")
 
@@ -766,16 +766,9 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
                     if worst > float(limit):
                         failures.append(f"{pred_name}: measured {worst:.6g} exceeds limit {float(limit):.6g}")
 
-    # Guard against bare closing gripper actions (no contact_label and no explicit holding/contact
-    # predicate) silently continuing into a subsequent pose/navigate group on an air-grasp.
-    explicit_contact_gate = bool(
-        has_holding
-        or gate.get("require_two_jaw_contact") is True
-        or gate.get("require_independent_lift") is True
-    )
+    # Every closing arm needs its own evidence before the next motion.
     if (
-        not explicit_contact_gate
-        and isinstance(actions, list)
+        isinstance(actions, list)
         and isinstance(next_actions, list)
         and any(isinstance(a, dict) and a.get("kind") in ("pose", "navigate") for a in next_actions)
     ):
@@ -787,7 +780,19 @@ def evaluate_deterministic_gate(gate, execution, progress, observation, *, actio
                 continue
             arm_name = _nonempty_str(action.get("arm"))
             checked.append("closing_gripper_contact")
-            if not _arm_has_measured_contact(arm_name, exec_map, prog_map, obs_map):
+            label = _nonempty_str(action.get("contact_label")) or holding_label
+            held, observed = _obs_held_map(obs_map)
+            if observed and (not _nonempty_str(held.get(arm_name)) or not _label_matches(held.get(arm_name), label)):
+                confirmed = False
+            elif gate.get("require_two_jaw_contact") is True:
+                confirmed, _ = _check_two_jaw_contact(label, arm_name, exec_map, prog_map, obs_map)
+            elif gate.get("require_independent_lift") is True:
+                confirmed, _ = _check_independent_lift(label, arm_name, exec_map, prog_map, obs_map)
+            elif label or has_holding_arm:
+                confirmed, _ = _check_holding(label, arm_name, exec_map, prog_map, obs_map)
+            else:
+                confirmed = observed or _arm_has_measured_contact(arm_name, exec_map, prog_map, obs_map)
+            if not confirmed:
                 failures.append(
                     f"closing_gripper_contact: {arm_name or 'gripper'} closed to opening={float(opening):.3g} "
                     "with no measured object contact before next motion group"

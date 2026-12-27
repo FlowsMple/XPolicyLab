@@ -145,6 +145,35 @@ class _RecordingScriptPolicy:
 
 
 class TestIter7SchemaStallsAndDexterous(unittest.TestCase):
+    def test_unexpected_replay_error_terminates_instead_of_retrying(self):
+        def replay(env, *_args):
+            env.tick += 1
+            raise OSError("unknown replay progress")
+
+        env = _SchemaAndStreakEnv()
+        episode = Episode(env, None, {"max_ticks": 50}, Path("."), time.monotonic() + 10)
+        episode.spec = env.describe([])
+        episode._prev_source_dir = Path(".")
+        episode._prev_trajectory = [{"after_tick": 2}]
+        episode._resume_hooks = {"replay_prefix_live": replay}
+        episode.dispatch("replay_previous_steps", {"up_to_step": 1}, 1, {}, {})
+        self.assertTrue(episode.feedback.terminated)
+        self.assertFalse(episode.feedback.success)
+        self.assertEqual(episode.feedback.reason, "prefix_verification_failed")
+
+    def test_explicit_contact_cannot_use_another_arm_or_an_earlier_tick(self):
+        for arm, tick in (("left", 10), ("right", 20), ("left", 20)):
+            progress = {"objects": {"cube": {"arms": {arm: {
+                "two_finger_contact": {"status": "confirmed", "native_tick": tick},
+            }}}}}
+            result = evaluate_deterministic_gate(
+                {"require_two_jaw_contact": True}, {"arrived": True}, progress, {"native_tick": 20},
+                actions=[{"kind": "gripper", "arm": "left", "opening": 0.1}],
+                next_actions=[{"kind": "pose", "arm": "left"}],
+            )
+            with self.subTest(arm=arm, tick=tick):
+                self.assertEqual(result["passed"], (arm, tick) == ("left", 20))
+
     def test_actionable_oneof_schema_errors_for_move_and_submit_trajectory(self):
         env = _SchemaAndStreakEnv()
         pose7 = [0.1, 0.2, 0.9, 1.0, 0.0, 0.0, 0.0]
