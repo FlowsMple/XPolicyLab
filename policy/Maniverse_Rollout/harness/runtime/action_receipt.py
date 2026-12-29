@@ -5,9 +5,15 @@ import math
 
 RECEIPT_LIMIT = 6000
 _FIRST = (
-    "pending_discarded", "pending_discard_reason", "checkpoint", "expectation_for_next_observation",
+    "pending_discarded", "pending_discard_reason", "pending_preflight", "checkpoint", "effect",
+    "reward_progress",
+    "expectation_for_next_observation", "settled_hold_ticks_skipped", "confirmed_collision_pairs",
     "interrupted", "rejected", "failed_stage", "reason", "arrived", "released", "detached",
-    "independent_lift_confirmed", "joint", "target", "position", "arm", "label", "applied_ticks",
+    "contact_confirmed", "independent_lift_confirmed", "joint", "target", "position", "initial",
+    "at_joint_limit", "joint_lower", "joint_upper", "measured_increment", "commanded_delta",
+    "opposite_direction_detected", "contact_lost_during_arc", "reached_joint_limit",
+    "partial_arc_limit", "settled_early", "contact_settled",
+    "arm", "label", "applied_ticks",
     "relative_pose", "relative_poses", "joint_replan", "frame", "measured_translation_m", "measured_rotation_vector_rad",
     "measured_tool_pose", "measured_opening", "measured_release_opening", "object_lift_m",
     "loaded_fingers", "remaining_finger_contacts", "supporting_actors", "recovery", "rejection",
@@ -65,7 +71,7 @@ def _bounded(value, budget):
             if room < 64:
                 continue
             # Reserve space for several independent outcomes, including recovery instructions.
-            cap = 850 if key in ("arms", "relative_poses", "recovery", "rejection") else 420
+            cap = 850 if key in ("arms", "relative_poses", "recovery", "rejection", "effect", "pending_preflight") else 420
             result[key] = _bounded(value[key], min(room, cap))
         return result
     return "value exceeds summary budget"
@@ -76,10 +82,11 @@ def compact_action_receipt(receipt):
     if _size(receipt) <= RECEIPT_LIMIT:
         return receipt
     groups = receipt.get("groups") if isinstance(receipt, dict) else None
-    if not isinstance(groups, list) or not 1 <= len(groups) <= 2:
+    if not isinstance(groups, list) or not 1 <= len(groups) <= 8:
         return _bounded(receipt, RECEIPT_LIMIT)
     envelope = {key: value for key, value in receipt.items() if key != "groups"}
-    result = dict(_bounded(envelope, 1400), summary_truncated=True)
-    per_group = (RECEIPT_LIMIT - _size(result) - 32) // len(groups)
+    env_cap = 1400 if len(groups) <= 2 else 900
+    result = dict(_bounded(envelope, env_cap), summary_truncated=True)
+    per_group = max(256, (RECEIPT_LIMIT - _size(result) - 32) // len(groups))
     result["groups"] = [_bounded(group, per_group) for group in groups]
     return result

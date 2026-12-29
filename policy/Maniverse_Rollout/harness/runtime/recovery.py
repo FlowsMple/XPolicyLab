@@ -11,6 +11,19 @@ _CAUSE_FIELDS = ("arm", "label", "link", "links", "other_arm", "other_link", "ob
 PUSH_ARC_STOPS = frozenset({"native_path_leaves_joint_arc", "planner_found_no_path", "trajectory_optimization_failed",
                             "push_prefix_insufficient_progress"})
 SOURCE_GRAVITY_METRICS = ("contact_line_nm", "jaw_axis_nm", "total_nm")
+_GRASP_PREREQUISITE_STATUSES = frozenset({
+    "await_safe_setdown",
+    "await_detachment",
+    "await_open_gripper",
+    "await_supported_recovery_choice",
+    "await_stable_transfer",
+    "await_wrist_clearance",
+})
+_GRASP_TERMINAL_REASONS = frozenset({
+    "target_out_of_arm_reach",
+})
+_NON_ROUTE_RECOVERY_KINDS = frozenset({"hand", "gripper", "disengage", "navigate"})
+_NON_ROUTE_RECOVERY_REASONS = frozenset({"unexpected_pick_contact", "placement_terminal_hand_collision"})
 
 
 def source_gravity_metrics(row):
@@ -264,6 +277,7 @@ class RecoveryQueue:
         self.sources = {}
         self.current = {}
         self.handover_destinations = {}
+        self._exhausted_route_keys = set()
         self.tick = None
 
     def remember_handover(self, args, result, tick):
@@ -284,6 +298,7 @@ class RecoveryQueue:
     def observe(self, actions, report, before, after, visible):
         if self.tick != after:
             self.current.clear()
+            self._exhausted_route_keys.clear()
             self.tick = after
         reason, evidence = _outcome(report)
         active = [a for a in actions if isinstance(a.get("arm"), str)]
@@ -326,6 +341,15 @@ class RecoveryQueue:
                     self.grasps.pop(carried, None)
                     self.current.pop(("grasp", carried), None)
         if before < after:
+            if any(a.get("kind") == "navigate" for a in actions):
+                # Base locomotion changes the entire arm workspace; retire older
+                # arm-workspace recovery records. Any slip caused by this very
+                # navigation is freshly registered below.
+                self.route = None
+                self.current.pop(("route", None), None)
+                for stale_label in list(self.grasps):
+                    self.grasps.pop(stale_label, None)
+                    self.current.pop(("grasp", stale_label), None)
             # A clearance/disengagement can make a previously loaded push arm available.
             if self.route:
                 retry_actions = [a for a in active if a["arm"] == self.route["evidence"].get("arm")]
@@ -335,10 +359,27 @@ class RecoveryQueue:
                     self.route = None
                 elif retry_actions:
                     self.route["due"] = True
-            for item in self.grasps.values():
+            for item_label, item in list(self.grasps.items()):
+                last_status = item.get("last_status")
+                awaiting_prereq = last_status is None or last_status in _GRASP_PREREQUISITE_STATUSES
                 relevant = {item["arm"], *item.get("observed_arms", ())}
-                if any(a["arm"] in relevant or _object(a) == item["label"] for a in active) or label == item["label"]:
-                    item["due"] = True
+                targeted_self = label == item_label or any(_object(a) == item_label for a in active)
+                targeted_other = any(
+                    (_object(a) not in (None, item_label))
+                    or (a.get("carry_label") not in (None, item_label))
+                    for a in active
+                )
+                if not awaiting_prereq and not targeted_self and targeted_other:
+                    self.grasps.pop(item_label, None)
+                    self.current.pop(("grasp", item_label), None)
+                    continue
+                if awaiting_prereq:
+                    if any(a["arm"] in relevant for a in active) or targeted_self:
+                        item["due"] = True
+                else:
+                    blocked_arms = set(item.get("observed_arms", ()))
+                    if targeted_self or any(a["arm"] in blocked_arms for a in active):
+                        item["due"] = True
             pending = self.grasps.get(label)
             if (len(active) == 1 and pending and primary.get("arm") == pending["arm"]
                     and primary.get("label") == label):
@@ -353,15 +394,30 @@ class RecoveryQueue:
         blocked_closure = (collision and before < after and primary.get("kind") == "pick" and primary.get("test_lift") is not False
                            and evidence.get("failed_stage") == "close" and candidate.get("lift_pose") is not None
                            and bool(arm and label and grasp_key))
-        if (collision or partial_push or contact_stop) and active and not blocked_closure:
+        non_route_only = (
+            not partial_push and not contact_stop
+            and (
+                all(a.get("kind") in _NON_ROUTE_RECOVERY_KINDS for a in active)
+                or reason in _NON_ROUTE_RECOVERY_REASONS
+            )
+        )
+        if (collision or partial_push or contact_stop) and active and not blocked_closure and not non_route_only:
             cause = contact_stop or ({**evidence, "reason": reason} if collision else partial_push)
             if arm:
                 cause.setdefault("arm", arm)
             if label:
                 cause.setdefault("label", label)
-            # Repeated zero-tick rejections do not spend planning time on the same routes.
-            if not (self.route and self.route["failed_tick"] == after and self.route["actions"] == actions
-                    and self.route["evidence"] == cause):
+            # Repeated zero-tick rejections do not spend planning time on the same routes or
+            # re-run exhausted route comparisons for the same (arm, label, reason) at this tick.
+            route_key = (cause.get("arm"), cause.get("label"), cause.get("reason"))
+            same_tick_exhausted = (
+                before == after and not partial_push and not contact_stop
+                and route_key in self._exhausted_route_keys
+            )
+            if not same_tick_exhausted and not (
+                self.route and self.route["failed_tick"] == after and self.route["actions"] == actions
+                and self.route["evidence"] == cause
+            ):
                 push = report.get("push_contact")
                 deferred = bool(contact_stop or (primary.get("kind") == "articulate" and isinstance(push, dict)
                                 and (push.get("loaded") is True or unloaded_push_pad(push))))
@@ -370,7 +426,12 @@ class RecoveryQueue:
                 if setup_goal:
                     self.route["push_setup_goal"] = setup_goal
                 self.current.pop(("route", None), None)
-        if before < after and arm and label and (blocked_closure or reason in GRASP_FAILURES | {"passive_object_slip"}):
+        articulated_pick = (
+            primary.get("kind") == "pick"
+            and (primary.get("test_lift") is False or bool(candidate.get("joint")) or bool(report.get("joint")))
+        )
+        if (before < after and arm and label and not articulated_pick
+                and (blocked_closure or reason in GRASP_FAILURES | {"passive_object_slip"})):
             origin = self.sources.get((arm, label), {})
             pending = {**origin, "due": True, "arm": arm, "label": label, "failed_tick": after,
                        "reason": reason, "evidence": evidence}
@@ -407,6 +468,7 @@ class RecoveryQueue:
         """The resumed scene has a fresh placement registry and no previous query IDs."""
         self.current.clear()
         self.handover_destinations.clear()
+        self._exhausted_route_keys.clear()
         for pending in [*self.sources.values(), *self.grasps.values()]:
             query = pending.get("source_query")
             if query and "placement_id" in query["input"]:
@@ -420,23 +482,50 @@ class RecoveryQueue:
 
     def comparisons(self, compare, remaining_ticks):
         for kind, key, pending in [("route", None, self.route),
-                                   *(("grasp", label, item) for label, item in self.grasps.items())]:
+                                   *(("grasp", label, item) for label, item in list(self.grasps.items()))]:
             if not pending or not pending.get("due"):
                 continue
             pending["due"] = False
             result = compare(kind, pending, remaining_ticks=remaining_ticks)
             if not isinstance(result, dict):
                 result = {"status": "comparison_unavailable", "reason": "no_supported_recovery_query"}
+            retired = False
             if kind == "route":
                 pending["deferred"] = result.get("retry_after_state_change") is True
+                if (result.get("status") in ("no_feasible_route", "comparison_unavailable")
+                        and not pending["deferred"]):
+                    ev = pending.get("evidence") or {}
+                    self._exhausted_route_keys.add((ev.get("arm"), ev.get("label"), ev.get("reason")))
+                if result.get("status") == "comparison_unavailable" and not pending["deferred"]:
+                    self.route = None
+                    self.current.pop((kind, key), None)
+                    retired = True
             else:
-                pending["observed_arms"] = sorted({*result.get("touching_arms", ()), *result.get("blocked_arms", {}),
-                                                  *(r["arm"] for r in result.get("options", ()) if r.get("arm"))})
+                status = result.get("status")
+                pending["last_status"] = status
+                observed_arms = sorted({*result.get("touching_arms", ()), *result.get("blocked_arms", {})})
+                if status not in _GRASP_PREREQUISITE_STATUSES:
+                    pending["full_probes"] = pending.get("full_probes", 0) + 1
+                # Cap re-probing on permanently blocked arms to avoid repeating costly multi-page comparisons.
+                pending["observed_arms"] = (
+                    observed_arms
+                    if status in _GRASP_PREREQUISITE_STATUSES or pending.get("full_probes", 0) < 2
+                    else []
+                )
+                if ((status == "unavailable" and result.get("reason") in _GRASP_TERMINAL_REASONS)
+                        or status in ("insufficient_alternatives", "comparison_unavailable")):
+                    self.grasps.pop(key, None)
+                    self.current.pop((kind, key), None)
+                    retired = True
             entry = {"kind": kind, "native_tick": self.tick, "failed_tick": pending["failed_tick"],
                      "cause": pending["evidence"], "comparison": result}
             if kind == "grasp":
                 entry.update(arm=pending["arm"], label=key, reason=pending["reason"])
                 if pending.get("goal_requires_refresh"):
                     entry["goal_requires_refresh"] = True
-            self.current[kind, key] = entry
+            # Retire the expensive probe independently of evidence valid at this tick.
+            actionable = (kind == "grasp" and result.get("status") == "insufficient_alternatives"
+                          and (result.get("options") or result.get("pickup_only_options")))
+            if not retired or actionable:
+                self.current[kind, key] = entry
             yield entry

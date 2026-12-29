@@ -62,6 +62,36 @@ def load_skills(directory):
     return skills
 
 
+def applicable_skills(skills, spec, tool_names):
+    """Filter out skills whose required robot/environment capabilities are strictly absent."""
+    if not skills or spec is None:
+        return dict(skills or {})
+    action_schema = getattr(getattr(spec, "action", None), "schema", None)
+    kind_enum = (
+        (action_schema.get("properties") or {}).get("kind", {}).get("enum")
+        if isinstance(action_schema, dict)
+        else None
+    )
+    if not isinstance(kind_enum, (list, tuple)) or not kind_enum:
+        return dict(skills)
+    kinds = {str(k) for k in kind_enum}
+    tools = {str(t) for t in (tool_names or ())}
+    obs_spec = getattr(spec, "observation", None)
+    obs_dict = obs_spec if isinstance(obs_spec, dict) else {}
+    filtered = {}
+    for name, skill in skills.items():
+        if name == "dexterous-hand-manipulation" and "hand" not in kinds and "propose_hand_grasp" not in tools:
+            continue
+        if name == "navigate-and-dock" and "navigate" not in kinds and "plan_navigation" not in tools:
+            continue
+        if name == "use-reference-demonstration" and "inspect_reference_video" not in tools and not obs_dict.get("reference_video"):
+            continue
+        if name == "operate-articulated-link" and "articulate" not in kinds:
+            continue
+        filtered[name] = skill
+    return filtered
+
+
 def skill_catalog(skills):
     return [{"name": s["name"], "description": s["description"]} for s in skills.values()]
 

@@ -1,5 +1,6 @@
 """Current-tick RoboDojo measurements and model-facing planning receipts."""
 from collections import OrderedDict
+from copy import deepcopy
 import json
 
 from ..contracts import RejectedAction, Tool, ToolResult
@@ -8,8 +9,16 @@ from .transfer_budget import compare_transfer_budget
 
 
 PLANNING_TOOLS = {
-    "propose_grasp", "propose_edge_grasp", "propose_placement", "propose_functional_transfer",
-    "propose_handover", "compute_grasp", "assess_grasp", "preview_motion", "object_move_target",
+    "propose_grasp", "propose_edge_grasp", "propose_hand_grasp", "compute_hand_grasp",
+    "plan_pick_and_place", "propose_placement", "propose_functional_transfer",
+    "propose_handover", "compute_grasp", "assess_grasp", "preview_motion",
+    "object_move_target", "propose_support_motion",
+}
+_CACHEABLE_PLANNING_TOOLS = {
+    "propose_grasp", "propose_edge_grasp", "propose_hand_grasp", "compute_hand_grasp",
+    "plan_pick_and_place", "propose_placement", "propose_functional_transfer",
+    "compute_grasp", "assess_grasp", "preview_motion", "object_move_target",
+    "propose_support_motion", "propose_base_pose", "plan_navigation",
 }
 READ_QUERY_RESULT = Tool("read_query_result", "Read the complete original planning result for a result_id "
                          "shown at the current native tick. This does not rerun the planner.", {
@@ -34,11 +43,33 @@ class CurrentTickQueries:
         self.geometry = {}
         self.features = OrderedDict()
         self.full_results = {}
+        self.planning_cache = {}
 
     def clear(self):
         self.geometry.clear()
         self.features.clear()
         self.full_results.clear()
+        self.planning_cache.clear()
+
+    def planning_result(self, name, key, args=None):
+        if name not in _CACHEABLE_PLANNING_TOOLS:
+            return None
+        if name in ("plan_navigation", "propose_base_pose") and args and args.get("rebake_navmesh"):
+            return None
+        cached = self.planning_cache.get((name, key))
+        return deepcopy(cached) if cached is not None else None
+
+    def remember_planning(self, name, key, result, args=None):
+        if name not in _CACHEABLE_PLANNING_TOOLS or not isinstance(result, dict):
+            return
+        if name in ("plan_navigation", "propose_base_pose") and args and args.get("rebake_navmesh"):
+            for cache_key in list(self.planning_cache):
+                if cache_key[0] in ("plan_navigation", "propose_base_pose"):
+                    del self.planning_cache[cache_key]
+            return
+        if "rejected" in result or "error" in result:
+            return
+        self.planning_cache[(name, key)] = deepcopy(result)
 
     def measurement_result(self, name, args, key):
         if name == "fit_functional_feature":
@@ -113,15 +144,29 @@ class CurrentTickQueries:
         for key, value in result.items():
             if (key.endswith(("_scope", "_rejections", "_offset", "_query", "_action"))
                     or key in ("accepted", "reason", "rejected", "rejection", "scope", "next", "grasp_method",
-                               "entry_tool_pose", "tool_pose", "arm", "label", "point_env_m", "support_normal_env")):
+                               "entry_tool_pose", "tool_pose", "arm", "label", "point_env_m", "support_normal_env",
+                               "strategy", "preshape", "feasible", "rejected_summary", "screened_count",
+                               "object_dims_m", "object_center_env_m", "grasp", "placement", "pick_action", "place_action",
+                               "support_label", "placement_id", "placement_pose", "approach_offset_m",
+                               "grasp_candidate", "estimated_motion_ticks", "execution_mode",
+                               "ready_submit_trajectory", "ready_submit_trajectory_candidates",
+                               "best_partial_progress", "time_budget_exhausted",
+                               "joints_outside_assembly_tolerance")
+                    or (key == "search" and not result.get("candidates"))):
                 summary[key] = value
         fields = ("candidate_id", "grasp_key", "placement_id", "id", "input_index", "feasible", "actions",
-                  "motion_ticks", "arm", "label", "holding_arm", "annotation_index", "flipped",
-                  "contact_mode", "joint", "joint_target", "width_mm", "rejected", "rejection",
-                  "pickup_closure_rejection", "previous_failure", "prior_failed_grasp_comparison",
-                  "scope", "contact_prediction_scope", "predicted_contact_bodies", "previewed_joint_position",
-                  "insertion_status", "entry_starts_outside_sampled_slot", "object_pose", "approach_offset_m",
+                  "motion_ticks", "estimated_motion_ticks", "arm", "label", "holding_arm", "annotation_index", "flipped",
+                  "contact_mode", "strategy", "preshape", "delivery_feasible", "joint", "joint_target", "width_mm",
+                  "rejected", "rejection", "pickup_closure_rejection", "previous_failure",
+                  "prior_failed_grasp_comparison", "scope", "contact_prediction_scope",
+                  "predicted_contact_bodies", "previewed_joint_position", "insertion_status",
+                  "entry_starts_outside_sampled_slot", "object_pose", "approach_offset_m",
                   "terminal_hand_clearance")
+        if "preview_motion_input" in result and "geometry" in result:
+            summary.update({k: result[k] for k in ("geometry", "friction", "support_label", "opening",
+                                                   "preview_motion_input", "mass_kg", "filtered") if k in result})
+            fields += ("kind", "expected_link", "contact_env_m", "contact_tool_m", "clearance_lower_bound_m",
+                       "estimate", "steps", "retreat_env", "push_env")
         for key in ("candidate", "candidates", "partial_candidates", "pickup_only_candidates"):
             rows = result.get(key)
             if key == "candidate" and isinstance(rows, dict):
@@ -192,7 +237,7 @@ def planning_evidence(name, result, *, remaining_ticks=None, query=None, native_
         return costs
 
     keys = ("reachability", "planning_rejections", "rejections", "next_offset", "next_source_offset", "next_seed_offset",
-            "rejected", "bottom_axis_alignment")
+            "rejected", "bottom_axis_alignment", "time_budget_exhausted")
     evidence = {key: result[key] for key in keys if key in result}
     if result.get("rejected") == "scene_collision_geometry_missing" and "obstacle" in result:
         evidence["obstacle"] = result["obstacle"]
@@ -211,6 +256,8 @@ def planning_evidence(name, result, *, remaining_ticks=None, query=None, native_
         evidence["held_landing_comparison"] = result["held_landing_comparison"]
     if name == "propose_edge_grasp" and result.get("cross_page_preview"):
         evidence["cross_page_preview"] = result["cross_page_preview"]
+    if name == "propose_support_motion":
+        evidence.update({key: result[key] for key in ("geometry", "friction", "preview_motion_input") if key in result})
     if name == "preview_motion":
         evidence.update({key: result[key] for key in ("feasible", "motion_ticks", "rejection") if key in result})
         if "recommended_candidate_id" in result:
@@ -222,6 +269,35 @@ def planning_evidence(name, result, *, remaining_ticks=None, query=None, native_
         evidence.update({key: result[key] for key in ("accepted", "width_mm", "width_measured",
                                                        "aperture", "rejection", "kinematic_screened")
                          if key in result})
+    if name in ("compute_hand_grasp", "compute_grasp"):
+        evidence.update({key: result[key] for key in (
+            "feasible", "arm", "label", "preshape", "candidate_id", "grasp_key",
+            "computed_pregrasp_pose", "computed_grasp_pose",
+            "pregrasp_pose", "tool_pose", "lift_pose", "rejected_summary",
+        ) if key in result})
+        cand = result.get("candidate")
+        if isinstance(cand, dict):
+            compact_cand = {
+                k: cand[k]
+                for k in ("candidate_id", "grasp_key", "arm", "label", "preshape",
+                          "pregrasp_pose", "tool_pose", "lift_pose")
+                if k in cand
+            }
+            if compact_cand:
+                evidence["candidate"] = compact_cand
+    if name == "plan_pick_and_place":
+        evidence.update({key: result[key] for key in (
+            "feasible", "arm", "label", "support_label", "placement_id", "placement_pose",
+            "approach_offset_m", "estimated_motion_ticks", "execution_mode", "best_partial_progress",
+            "grasp_rejections", "transport_rejections", "place_rejections", "time_budget_exhausted",
+            "ready_submit_trajectory", "recommended_pre_action",
+        ) if key in result})
+        gc = result.get("grasp_candidate")
+        if isinstance(gc, dict):
+            evidence["grasp_candidate"] = {
+                k: gc[k] for k in ("candidate_id", "grasp_key", "arm", "label", "width_mm")
+                if k in gc
+            }
     candidates = result.get("candidates")
     if (name == "propose_edge_grasp" and isinstance(query, dict) and query.get("include_open_standoff")
             and isinstance(query.get("arm"), str) and isinstance(query.get("label"), str)):

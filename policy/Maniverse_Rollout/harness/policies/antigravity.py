@@ -22,6 +22,7 @@ from .prompts import SYSTEM, prepare_decision_inputs
 
 _CHECKPOINT_TOOL = "checkpoint_decision"
 _QUOTA_RE = re.compile(r"quota\s+(has\s+been\s+)?exhausted|rate\s+limit\s+exceeded", re.I)
+_UNSET = object()
 
 
 def _agy_supports_stream_json(agy_bin: str) -> bool:
@@ -249,6 +250,7 @@ class _PersistentAgySession:
         self.session_dir = session_dir.resolve()
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.schema_tool_names = set(schema_tool_names)
+        self.effort = effort
         self.shared_tools_path = self.session_dir / "available_tools.json"
         self.turns_completed = 0
         self.tools_digest: str | None = None
@@ -418,6 +420,11 @@ class AntigravityCLIPolicy:
         self._sessions: dict[str, _PersistentAgySession] = {}
         self._session_root = (self.output / "_agy_sessions").resolve()
         self._main_key: str | None = None
+        self._standby_lock = threading.Lock()
+        self._standby_sessions: dict[str, tuple[str | None, _PersistentAgySession]] = {}
+        self._standby_inflight: dict[str, tuple[str | None, set[str], threading.Event]] = {}
+        self._session_seq = 0
+        self._closing = False
 
     @property
     def usage(self) -> dict[str, Any]:
@@ -425,7 +432,17 @@ class AntigravityCLIPolicy:
                 "reported_tokens": sum(self.tokens.values()), "unknown_usage_calls": self.unknown_usage}
 
     def close(self) -> None:
-        sessions = list(self._sessions.values())
+        with self._standby_lock:
+            self._closing = True
+            standbys = [sess for _, sess in self._standby_sessions.values()]
+            self._standby_sessions.clear()
+            inflight_events = [ev for _, _, ev in self._standby_inflight.values()]
+        for ev in inflight_events:
+            ev.wait(timeout=0.5)
+        with self._standby_lock:
+            standbys.extend(sess for _, sess in self._standby_sessions.values())
+            self._standby_sessions.clear()
+        sessions = [*self._sessions.values(), *standbys]
         self._sessions.clear()
         self._main_key = None
         for session in sessions:
@@ -441,10 +458,132 @@ class AntigravityCLIPolicy:
         session = self._sessions.pop(key, None)
         if session is not None:
             session.close()
+            shutil.rmtree(session.session_dir, ignore_errors=True)
         if self._main_key == key:
             self._main_key = None
 
-    def _get_or_create_session(self, key: str, tool_names: list[str], *, include_checkpoint: bool) -> _PersistentAgySession:
+    def _next_session_dir(self, key: str) -> Path:
+        with self._standby_lock:
+            self._session_seq += 1
+            seq = self._session_seq
+        return self._session_root / f"{key}_{seq:03d}"
+
+    def _schedule_standby(
+        self, key: str, tool_names: list[str], *, include_checkpoint: bool, effort: Any = _UNSET,
+    ) -> bool:
+        """Spawn a standby persistent ``agy`` session in a background thread for 0 ms startup/rotation."""
+        if not self.persistent:
+            return False
+        override = os.environ.get("WONDERSIM_AGY_PREWARM", "1").strip().lower()
+        if override in {"0", "false", "no", "off"}:
+            return False
+        schema_names = list(tool_names)
+        if include_checkpoint and _CHECKPOINT_TOOL not in schema_names:
+            schema_names.append(_CHECKPOINT_TOOL)
+        launch_effort = self.effort if effort is _UNSET else effort
+        req_set = set(schema_names)
+        with self._standby_lock:
+            if self._closing:
+                return False
+            ready = self._standby_sessions.get(key)
+            if ready is not None and ready[0] == launch_effort and ready[1].alive and req_set <= ready[1].schema_tool_names:
+                return False
+            if key in self._standby_inflight:
+                return False
+            done_ev = threading.Event()
+            self._standby_inflight[key] = (launch_effort, req_set, done_ev)
+            self._session_seq += 1
+            sess_dir = self._session_root / f"{key}_{self._session_seq:03d}"
+
+        def _spawn() -> None:
+            session: _PersistentAgySession | None = None
+            try:
+                session = _PersistentAgySession(
+                    agy_bin=self.agy_bin,
+                    model=self.model,
+                    session_dir=sess_dir,
+                    schema_tool_names=schema_names,
+                    sandbox=self.sandbox,
+                    effort=launch_effort,
+                )
+                old_sess: _PersistentAgySession | None = None
+                with self._standby_lock:
+                    if self._closing:
+                        old_sess = session
+                        session = None
+                    else:
+                        prev = self._standby_sessions.get(key)
+                        if prev is not None:
+                            old_sess = prev[1]
+                        self._standby_sessions[key] = (launch_effort, session)
+                if old_sess is not None:
+                    old_sess.close()
+                    shutil.rmtree(old_sess.session_dir, ignore_errors=True)
+            except Exception:
+                if session is not None:
+                    session.close()
+                    shutil.rmtree(session.session_dir, ignore_errors=True)
+            finally:
+                with self._standby_lock:
+                    self._standby_inflight.pop(key, None)
+                done_ev.set()
+
+        threading.Thread(target=_spawn, name=f"agy-prewarm-{key[:8]}", daemon=True).start()
+        return True
+
+    def warm_up(self, tools: Any, *, has_skills: bool = False) -> None:
+        """Asynchronously pre-warm the initial persistent ``agy`` session before Turn 1."""
+        if not self.persistent:
+            return
+        try:
+            tool_names = [compatible_tool_definition(tool)["name"] for tool in tuple(tools or ())]
+        except Exception:
+            return
+        if not tool_names:
+            return
+        system = self.system_prompt
+        if has_skills:
+            from ..runtime.skills import AGENT_INSTRUCTIONS
+
+            system = system + "\n\n" + AGENT_INSTRUCTIONS
+        key = hashlib.sha256(system.encode("utf-8")).hexdigest()[:16]
+        if key in self._sessions and self._sessions[key].alive:
+            return
+        self._schedule_standby(
+            key,
+            tool_names,
+            include_checkpoint=(self.checkpoint_mode == "inline" and self.system_prompt == SYSTEM),
+            effort=self.effort,
+        )
+
+    def _take_standby(
+        self, key: str, required_names: set[str], launch_effort: str | None,
+    ) -> _PersistentAgySession | None:
+        inflight_ev: threading.Event | None = None
+        with self._standby_lock:
+            inflight = self._standby_inflight.get(key)
+            if inflight is not None and inflight[0] == launch_effort and required_names <= inflight[1]:
+                inflight_ev = inflight[2]
+        if inflight_ev is not None:
+            inflight_ev.wait(timeout=3.0)
+        stale: _PersistentAgySession | None = None
+        chosen: _PersistentAgySession | None = None
+        with self._standby_lock:
+            entry = self._standby_sessions.pop(key, None)
+            if entry is not None:
+                st_effort, st_sess = entry
+                if st_effort == launch_effort and st_sess.alive and required_names <= st_sess.schema_tool_names:
+                    chosen = st_sess
+                else:
+                    stale = st_sess
+        if stale is not None:
+            stale.close()
+            shutil.rmtree(stale.session_dir, ignore_errors=True)
+        return chosen
+
+    def _get_or_create_session(
+        self, key: str, tool_names: list[str], *, include_checkpoint: bool, effort: Any = _UNSET,
+    ) -> _PersistentAgySession:
         existing = self._sessions.get(key)
         if existing is not None and existing.alive:
             return existing
@@ -453,12 +592,38 @@ class AntigravityCLIPolicy:
         schema_names = list(tool_names)
         if include_checkpoint and _CHECKPOINT_TOOL not in schema_names:
             schema_names.append(_CHECKPOINT_TOOL)
+        launch_effort = self.effort if effort is _UNSET else effort
+        standby = self._take_standby(key, set(schema_names), launch_effort)
+        if standby is not None:
+            self._sessions[key] = standby
+            return standby
         session = _PersistentAgySession(
-            agy_bin=self.agy_bin, model=self.model, session_dir=self._session_root / key,
-            schema_tool_names=schema_names, sandbox=self.sandbox, effort=self.effort,
+            agy_bin=self.agy_bin, model=self.model, session_dir=self._next_session_dir(key),
+            schema_tool_names=schema_names, sandbox=self.sandbox, effort=launch_effort,
         )
         self._sessions[key] = session
         return session
+
+    def _after_turn_completed(
+        self, active_session: _PersistentAgySession | None, key: str | None,
+        tool_names: list[str], *, include_checkpoint: bool,
+    ) -> None:
+        """Optional hook run after turn usage updates (e.g. standby pre-warm before rotation)."""
+        del active_session, key, tool_names, include_checkpoint
+
+    def _prepare_persistent_plan_session(
+        self, key: str, context: dict[str, Any], images: Any, tool_names: list[str],
+    ) -> tuple[Any, dict[str, Any]]:
+        """Optional hook run before acquiring/reusing a persistent planning session."""
+        del key, context, images, tool_names
+        return _UNSET, {}
+
+    def _extra_receipt_fields(
+        self, active_session: _PersistentAgySession | None, session_mode: str,
+    ) -> dict[str, Any]:
+        """Optional hook returning extra telemetry fields for ``api_NNNN.json``."""
+        del active_session, session_mode
+        return {}
 
     def _run_oneshot(self, system, context, images, tool_defs, tool_names, *, api_path, deadline, started, mode, session_mode):
         turn_dir = (self.output / "_agy_turns" / f"turn_{self.calls:04d}").resolve()
@@ -571,6 +736,9 @@ class AntigravityCLIPolicy:
         )
 
         active_session: _PersistentAgySession | None = None
+        active_key: str | None = None
+        active_include_cp = False
+        rotation_meta: dict[str, Any] = {}
         if not self.persistent or (prepared.is_checkpoint and not use_inline_cp):
             session_mode = "oneshot" if not self.persistent else "oneshot_isolated"
             envelope = self._run_oneshot(
@@ -588,6 +756,9 @@ class AntigravityCLIPolicy:
             )
         else:
             key = hashlib.sha256(prepared.system.encode("utf-8")).hexdigest()[:16]
+            launch_effort, rotation_meta = self._prepare_persistent_plan_session(
+                key, prepared.context, images, tool_names,
+            )
             existing = self._sessions.get(key)
             if existing is not None and existing.alive and not (set(tool_names) <= existing.schema_tool_names):
                 session_mode = "oneshot_fallback"
@@ -598,7 +769,9 @@ class AntigravityCLIPolicy:
             else:
                 try:
                     session = self._get_or_create_session(
-                        key, tool_names, include_checkpoint=(self.checkpoint_mode == "inline" and prepared.base_system == SYSTEM),
+                        key, tool_names,
+                        include_checkpoint=(self.checkpoint_mode == "inline" and prepared.base_system == SYSTEM),
+                        effort=launch_effort,
                     )
                 except FileNotFoundError:
                     self._fail(api_path, "antigravity_cli_not_found", started, retryable=False)
@@ -608,6 +781,8 @@ class AntigravityCLIPolicy:
                     self._main_key = key
                 session_mode = "persistent"
                 active_session = session
+                active_key = key
+                active_include_cp = (self.checkpoint_mode == "inline" and prepared.base_system == SYSTEM)
                 envelope = self._run_persistent(
                     key, session, prepared.system, prepared.context, images, tool_defs, tool_names,
                     is_checkpoint_inline=False, api_path=api_path, deadline=deadline, started=started,
@@ -624,6 +799,10 @@ class AntigravityCLIPolicy:
             for k in USAGE_FIELDS:
                 self.tokens[k] += turn_usage[k]
             self.unknown_usage -= 1
+        if active_session is not None and active_key is not None:
+            self._after_turn_completed(
+                active_session, active_key, tool_names, include_checkpoint=active_include_cp,
+            )
 
         status = str(envelope.get("status", "")).upper()
         receipt: dict[str, Any] = {
@@ -635,6 +814,11 @@ class AntigravityCLIPolicy:
         }
         if active_session is not None and raw_usage is not None:
             receipt["session_cumulative_usage"] = raw_usage
+        if rotation_meta:
+            receipt.update(rotation_meta)
+        extra_fields = self._extra_receipt_fields(active_session, session_mode)
+        if extra_fields:
+            receipt.update(extra_fields)
         write_json(api_path, receipt)
         if status and status != "SUCCESS":
             raise RetryablePolicyError("api_incomplete_response")

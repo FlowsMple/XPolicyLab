@@ -177,7 +177,7 @@ class Model(ModelTemplate):
             "mock_policy": bool(cfg.get("mock_policy", False) or cfg.get("mock_qwen", False)),
             "max_ticks": int(cfg.get("max_ticks", 8000)),
             "max_api_calls": int(cfg.get("max_api_calls", 96)),
-            "max_reported_tokens": int(cfg.get("max_reported_tokens", 12000000)),
+            "max_reported_tokens": int(cfg.get("max_reported_tokens", 48000000)),
             "max_output_tokens": int(cfg.get("max_output_tokens", 49152)),
             "request_seconds": int(cfg.get("request_seconds", 240)),
             "wall_seconds": int(cfg.get("wall_seconds", 3600)),
